@@ -7264,7 +7264,7 @@ async function createApp() {
           if (xn < 4 || xn > 996 || yn < 4 || yn > 996 || conf < minConfidence) {
             return { found: false as const };
           }
-          const needsZoomRefine = boxW <= 0 || boxH <= 0 || boxW < 210 || boxH < 115;
+          const needsZoomRefine = boxW > 0 && boxH > 0 && (boxW < 155 || boxH < 85);
           return {
             found: true as const,
             xNorm: Math.round(xn),
@@ -7397,47 +7397,28 @@ async function createApp() {
       const prevActionLogStrings = Array.isArray(skydivePreviousActions)
         ? skydivePreviousActions.filter((entry): entry is string => typeof entry === 'string')
         : [];
-      const hasMultiStepConnector =
-        /(?:\s(?:ثم|بعدين|بعدها|وبعدين|وبعدها)\s|\sو(?:اضغط|اضغطي|اكتب|اكتبي|ابحث|ابحثي|دوس|دوسي|شغل|شغلي|افتح|افتحي|مرر|مرري|اسحب|اسحبي|انزل|انزلي|اطلع|اطلعي|اختار|اختاري|ادخل|ادخلي|ارسل|ارسلي)|\b(?:then|and then|and tap|and click|and type|and search|and press|and open)\b)/i.test(
-          effectivePrompt
-        );
-      const isSearchGoal =
-        /(?:ابحث|ابحثي|دور|دوري|فتش|فتشي|\bsearch\b)/i.test(normalizedPrompt) &&
-        !/(?:اضغط|اضغطي|افتح|افتحي|دوس|دوسي|انقر|انقري|اكبس|اكبسي)\s+(?:على\s+|علي\s+)?(?:زر\s+|ايقونه\s+|أيقونة\s+|علامه\s+|علامة\s+)?(?:ال)?بحث/.test(
-          normalizedPrompt
-        );
       const hasPendingSearchSubmit = prevActionLogStrings.some((s) => s.includes('BUT search/enter'));
       const prevSucceededActionKeys = new Set<string>();
-      let prevAlreadySucceededTerminal = false;
       for (const entry of prevActionLogStrings) {
-        if (!entry.includes('-> ok') || entry.includes('BUT search/enter')) {
+        if (!entry.includes('-> ok') || entry.includes('BUT search/enter') || entry.includes('screenChanged=false')) {
           continue;
         }
         const m = entry.match(/step\s+\d+:\s*([a-z_]+)\(([^)]*)\)\s*->\s*ok/i);
         if (m) {
-          const actLower = m[1].trim().toLowerCase();
-          if (['status', 'read_screen', 'screenshot', 'wait'].includes(actLower)) continue;
-          prevSucceededActionKeys.add(`${actLower}|${m[2].trim().toLowerCase()}`);
-          if (isSearchGoal) {
-            if (['search', 'submit', 'search_key', 'text'].includes(actLower)) {
-              prevAlreadySucceededTerminal = true;
-            }
-          } else {
-            prevAlreadySucceededTerminal = true;
-          }
-        } else if (!isSearchGoal) {
-          prevAlreadySucceededTerminal = true;
+          prevSucceededActionKeys.add(`${m[1].trim().toLowerCase()}|${m[2].trim().toLowerCase()}`);
         }
       }
-      // Hard stop gate: if a non-chained request ALREADY succeeded in an earlier step,
-      // clear any extra proposed actions immediately and NEVER invent more taps!
-      if (skydiveOverlay && !hasMultiStepConnector && !hasPendingSearchSubmit && prevAlreadySucceededTerminal) {
-        deviceActions.splice(0, deviceActions.length);
-        finalJoinedReply = buildStopReasonSummaryAr('single_shot_completed');
-        finalReplies = [finalJoinedReply];
-      }
+      const prevAlreadySucceededAnyNonReadOnly = prevActionLogStrings.some((s) => {
+        if (!s.includes('-> ok') || s.includes('BUT search/enter')) return false;
+        const m = s.match(/step\s+\d+:\s*([a-z_]+)\(/i);
+        if (!m) return false;
+        return !['status', 'read_screen', 'screenshot', 'wait', 'scroll_down', 'scroll_up', 'scroll_left', 'scroll_right'].includes(
+          m[1].trim().toLowerCase()
+        );
+      });
+      const isGoalSingleStep = isSingleStepAndroidGoal(effectivePrompt);
 
-      if (skydiveOverlay && (hasMultiStepConnector || !prevAlreadySucceededTerminal) && validLiveFrame && !reqAbortController.signal.aborted) {
+      if (skydiveOverlay && validLiveFrame && !reqAbortController.signal.aborted) {
         const isVisualDescriptionTarget =
           /(?:فيديو|مقطع|شورت|سورتش|ريل|صوره|صورة|اللي\s+فيه|فيه\s+|مكتوب|كاتب|نظار|رجال|شخص|احمر|أحمر|اخضر|أخضر|ازرق|أزرق|اصفر|أصفر|اسود|أسود|ابيض|أبيض|برتقالي|داكن|فاتح|مظهر|ليلي|نهاري|اول\s+واحد|ثاني|ثالث|رابع|اليمين|اليسار|الاعلى|الأعلى|الاسفل|الأسفل)/.test(
             normalizedPrompt
@@ -7471,7 +7452,7 @@ async function createApp() {
               if (g.found && g.xNorm !== undefined && g.yNorm !== undefined) {
                 act.xNorm = g.xNorm;
                 act.yNorm = g.yNorm;
-                act.needsZoomRefine = g.needsZoomRefine ?? true;
+                act.needsZoomRefine = g.needsZoomRefine === true;
                 act.groundSource = 'vision';
                 if (g.boxW && g.boxW > 0) act.boxW = g.boxW;
                 if (g.boxH && g.boxH > 0) act.boxH = g.boxH;
@@ -7480,15 +7461,13 @@ async function createApp() {
                   act.action = 'tap';
                 }
               }
-            } else if (hasUsableCoords(act) && Number(act.elementId || 0) <= 0 && act.needsZoomRefine !== false) {
-              act.needsZoomRefine = true;
-              act.groundSource = 'vision';
             }
           }
         }
 
         // Rescue false "not found" refusals (including "ما قدرت ألقى زر داكن/فاتح" / video misses),
-        // ONLY when NO mutating action has succeeded yet — NEVER invent a random click after success!
+        // blocked off-app hallucinations, and missed tap/search requests —
+        // BUT NEVER invent a blind rescue tap after a single-step request already succeeded!
         const looksLikeTapRequest = /(?:اضغط|اضغطي|دوس|دوسي|انقر|انقري|اكبس|اكبسي|كليك|اختار|اختاري|فعل|فعلي|بدل|بدلي|حول|حولي|داكن|فاتح|مظهر|ليلي|نهاري|شغل|شغلي|افتح|افتحي|طق|طقي|فيديو|مقطع|شورت|سورتش|ريل|زر|\btap\b|\bclick\b|\bpress\b|\bplay\b)/i.test(
           normalizedPrompt
         );
@@ -7496,12 +7475,12 @@ async function createApp() {
           finalJoinedReply
         );
         const isPureQuestion = /^[؟?]|\b(?:ما هو|ما هي|وش هو|وش هي|ليش|لماذا|كيف|اشرح)\b/i.test(normalizedPrompt) && !looksLikeTapRequest;
-        const allPrevFailed = prevActionLogStrings.length === 0 || prevActionLogStrings.every((s) => !s.includes('-> ok'));
+        const blockRescueAfterSingleSuccess = isGoalSingleStep && prevAlreadySucceededAnyNonReadOnly && !hasPendingSearchSubmit;
         if (
           deviceActions.length === 0 &&
           !isPureQuestion &&
-          !hasPendingSearchSubmit &&
-          allPrevFailed &&
+          !blockRescueAfterSingleSuccess &&
+          !prevAlreadySucceededAnyNonReadOnly &&
           (looksLikeTapRequest || looksLikeNotFoundReply || skydiveBlockedLeavingAction)
         ) {
           const g = await groundTargetOnLiveFrame(effectivePrompt, effectivePrompt, 0.24);
@@ -7512,7 +7491,7 @@ async function createApp() {
               xNorm: g.xNorm,
               yNorm: g.yNorm,
               text: label,
-              needsZoomRefine: g.needsZoomRefine ?? true,
+              needsZoomRefine: g.needsZoomRefine === true,
               groundSource: 'vision',
               ...(g.boxW && g.boxW > 0 ? { boxW: g.boxW } : {}),
               ...(g.boxH && g.boxH > 0 ? { boxH: g.boxH } : {}),
@@ -7556,7 +7535,6 @@ async function createApp() {
           const targetKey = String(a.text || a.packageName || '').trim().slice(0, 32).toLowerCase();
           const sigKey = `${actName}|${targetKey}`;
           if (prevSucceededActionKeys.has(sigKey)) return false;
-          // Also deduplicate exact coordinate/target signature
           if (prevSucceededActionKeys.has(buildAndroidActionSignature(a as Record<string, unknown>))) return false;
           return true;
         });
@@ -7564,31 +7542,17 @@ async function createApp() {
           deviceActions.splice(0, deviceActions.length, ...filteredActions);
         }
       }
-      // On single-step requests, NEVER let the model bundle extra unrequested taps/scrolls/keys after the first action!
-      if (skydiveOverlay && !hasMultiStepConnector && deviceActions.length > 1) {
-        const firstMutIdx = deviceActions.findIndex(
-          (a) => !['status', 'read_screen', 'screenshot', 'wait'].includes(String(a.action || '').toLowerCase())
-        );
-        if (firstMutIdx >= 0) {
-          const firstAct = deviceActions[firstMutIdx];
-          const firstName = String(firstAct.action || '').toLowerCase();
-          const secondAct = deviceActions[firstMutIdx + 1];
-          const secondName = secondAct ? String(secondAct.action || '').toLowerCase() : '';
-          const keepSearchPair = firstName === 'search' && (secondName === 'submit' || secondName === 'search_key');
-          const trimmed = keepSearchPair ? [firstAct, secondAct] : [firstAct];
-          deviceActions.splice(0, deviceActions.length, ...trimmed);
-        }
-      }
       const launchedAppOnFirstStep =
         numericSkydiveStep === 1 &&
         deviceActions.some((a) =>
           ['launch', 'launch_app', 'open_browser', 'open_url'].includes(String(a.action || '').toLowerCase())
         );
+      const hasMultiStepConnector =
+        /(?:\s(?:ثم|بعدين|بعدها|وبعدين|وبعدها)\s|\sو(?:اضغط|اضغطي|اكتب|اكتبي|ابحث|ابحثي|دوس|دوسي|شغل|شغلي|مرر|مرري|اسحب|اسحبي|اختار|اختاري|ادخل|ادخلي|ارسل|ارسلي)|\b(?:then|and then|and tap|and click|and type|and search|and press)\b)/i.test(
+          effectivePrompt
+        );
       const performedTerminalSingleAction = deviceActions.some((a) => {
         const act = String(a.action || '').toLowerCase();
-        if (isSearchGoal) {
-          return ['search', 'submit', 'search_key'].includes(act);
-        }
         return [
           'launch',
           'launch_app',
@@ -7605,18 +7569,15 @@ async function createApp() {
           'double_tap',
           'long_press',
           'text',
-          'scroll_down',
-          'scroll_up',
-          'scroll_left',
-          'scroll_right',
-          'key',
         ].includes(act);
       });
-      const isGoalSingleStep = isSingleStepAndroidGoal(effectivePrompt);
+      const prevAlreadySucceededNonSearchSubmit = prevActionLogStrings.some(
+        (s) => s.includes('-> ok') && !s.includes('BUT search/enter') && !s.includes('screenChanged=false')
+      );
       // Hard stop gate: once a single-step request has executed its target action (now or previously),
       // STOP immediately so Nawa can NEVER keep clicking random buttons or ruin what she just did!
       const isSingleStepActionDone =
-        (performedTerminalSingleAction || prevAlreadySucceededTerminal) &&
+        (performedTerminalSingleAction || prevAlreadySucceededNonSearchSubmit) &&
         !hasMultiStepConnector &&
         !hasPendingSearchSubmit &&
         (isGoalSingleStep || !/(?:مجلد|فولدر|folder)/i.test(effectivePrompt));
@@ -7802,7 +7763,7 @@ async function createApp() {
         if (!Number.isFinite(xn) || !Number.isFinite(yn)) return { found: false as const };
         if (xn > 0 && xn <= 1) xn *= 1000;
         if (yn > 0 && yn <= 1) yn *= 1000;
-        if (xn < 3 || xn > 997 || yn < 3 || yn > 997 || conf < 0.28) return { found: false as const };
+        if (xn < 3 || xn > 997 || yn < 3 || yn > 997 || conf < 0.45) return { found: false as const };
         return {
           found: true as const,
           xNorm: Math.round(xn),

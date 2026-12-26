@@ -478,7 +478,7 @@ class NawaAccessibilityService : AccessibilityService() {
         return bestNode
     }
 
-    private fun snapToSmallClickableCenter(x: Float, y: Float, maxRadiusPx: Float = 38f): Pair<Float, Float> {
+    private fun snapToSmallClickableCenter(x: Float, y: Float, maxRadiusPx: Float = 22f): Pair<Float, Float> {
         val (rw, rh) = getRealScreenSize()
         val roots = getTargetAppWindows()
         if (roots.isEmpty()) return Pair(x, y)

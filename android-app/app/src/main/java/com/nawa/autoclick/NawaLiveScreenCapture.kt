@@ -166,11 +166,11 @@ object NawaLiveScreenCapture {
                 strokeWidth = 1.6f
             }
             val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.argb(150, 15, 23, 42)
+                color = Color.argb(95, 15, 23, 42)
             }
             val txtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = Color.argb(245, 94, 234, 212)
-                textSize = (w * 0.020f).coerceIn(13f, 18f)
+                color = Color.argb(215, 94, 234, 212)
+                textSize = (w * 0.017f).coerceIn(11f, 15f)
                 isFakeBoldText = true
                 textAlign = Paint.Align.CENTER
             }
@@ -186,17 +186,17 @@ object NawaLiveScreenCapture {
             for (tv in ticks) {
                 val fx = w * (tv / 1000f)
                 val fy = h * (tv / 1000f)
-                canvas.drawLine(fx, 0f, fx, 8f, tickPaint)
-                canvas.drawLine(0f, fy, 8f, fy, tickPaint)
-                if (tv % 100 == 0) {
-                    val tw = 34f
-                    val th = 16f
+                canvas.drawLine(fx, 0f, fx, 6f, tickPaint)
+                canvas.drawLine(0f, fy, 6f, fy, tickPaint)
+                if (tv % 200 == 0) {
+                    val tw = 26f
+                    val th = 12f
                     canvas.drawRect(fx - tw / 2f, 0f, fx + tw / 2f, th, bgPaint)
-                    canvas.drawText(tv.toString(), fx, th - 3f, txtPaint)
-                    val lw = 34f
-                    val lh = 16f
+                    canvas.drawText(tv.toString(), fx, th - 2f, txtPaint)
+                    val lw = 26f
+                    val lh = 12f
                     canvas.drawRect(0f, fy - lh / 2f, lw, fy + lh / 2f, bgPaint)
-                    canvas.drawText(tv.toString(), lw / 2f, fy + 4.5f, txtPaint)
+                    canvas.drawText(tv.toString(), lw / 2f, fy + 3.5f, txtPaint)
                 }
             }
             val out = ByteArrayOutputStream()

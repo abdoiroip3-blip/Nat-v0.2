@@ -1230,26 +1230,13 @@ class NawaOverlayService : Service() {
         return -1f
     }
 
-    private fun hasExplicitConnector(rawPrompt: String): Boolean {
+    private fun isMultiStepPrompt(rawPrompt: String): Boolean {
         val p = normArabic(rawPrompt)
-        return p.contains(" ثم ") || p.contains(" وبعدين ") || p.contains(" وبعدها ") ||
+        val hasConnector = p.contains(" ثم ") || p.contains(" وبعدين ") || p.contains(" وبعدها ") ||
             p.contains(" بعدها ") || p.contains(" بعدين ") ||
             Regex("\\sو(?:اضغط|اضغطي|اكتب|اكتبي|ابحث|ابحثي|دوس|دوسي|شغل|شغلي|افتح|افتحي|مرر|مرري|اسحب|اسحبي|انزل|انزلي|اطلع|اطلعي|اختار|اختاري|ادخل|ادخلي|ارسل|ارسلي)").containsMatchIn(p) ||
             Regex("\\b(then|and then|and tap|and click|and type|and search|and press|and open)\\b", RegexOption.IGNORE_CASE).containsMatchIn(rawPrompt)
-    }
-
-    private fun isSearchOnlyGoal(rawPrompt: String): Boolean {
-        val p = normArabic(rawPrompt)
-        val hasSearchVerb = p.contains("ابحث") || p.contains("دور") || p.contains("فتش") ||
-            Regex("\\bsearch\\b", RegexOption.IGNORE_CASE).containsMatchIn(rawPrompt)
-        if (!hasSearchVerb) return false
-        val justPressSearchIcon = Regex("(?:اضغط|اضغطي|افتح|افتحي|دوس|دوسي|انقر|انقري|اكبس|اكبسي)\\s+(?:على\\s+|علي\\s+)?(?:زر\\s+|ايقونه\\s+|علامه\\s+)?(?:ال)?بحث").containsMatchIn(p)
-        return !justPressSearchIcon
-    }
-
-    private fun isMultiStepPrompt(rawPrompt: String): Boolean {
-        val p = normArabic(rawPrompt)
-        if (hasExplicitConnector(rawPrompt)) return true
+        if (hasConnector) return true
         // Single requests mentioning BOTH an app and an in-app verb (e.g. "في يوتيوب اضغطي على البحث")
         val hasActionVerb = p.contains("اضغط") || p.contains("دوس") || p.contains("اكتب") ||
             p.contains("ابحث") || p.contains("دور") || p.contains("فتش") ||
@@ -1381,7 +1368,6 @@ class NawaOverlayService : Service() {
             val executedSuccessSignatures = mutableSetOf<String>()
             var consecutiveFailures = 0
             var anyActionExecutedOverall = false
-            var anyTerminalActionSucceeded = false
             var visualRetriesUsed = 0
             var selfCorrectionsUsed = 0
             var finalReply = ""
@@ -1408,7 +1394,6 @@ class NawaOverlayService : Service() {
                         activePrompt = steer
                         lastUserPrompt = steer
                         multiStepHint = isMultiStepPrompt(steer)
-                        anyTerminalActionSucceeded = false
                         executedLog.add("LIVE_USER_STEER at step $step: \"$steer\"")
                         updateLiveStatus("↻ أعدّل: ${steer.take(18)}")
                     } else {
@@ -1642,17 +1627,6 @@ class NawaOverlayService : Service() {
                                 if (actName == "launch" || actName == "launch_app" || actName == "open_browser" || actName == "open_url" || actName == "open_app_drawer" || actName == "open_settings") {
                                     stepChangedApp = true
                                 }
-                                val isSearchIncompleteAct = isSearchOnlyGoal(activePrompt) &&
-                                    (actLower == "tap" || actLower == "tap_text" || actLower == "launch" || actLower == "launch_app" || actLower == "open_browser" || actLower == "open_url")
-                                val isTerminalSuccess = !isReadOnlyAct && !stepNeedsSearchSubmit && !isSearchIncompleteAct
-                                if (isTerminalSuccess) {
-                                    anyTerminalActionSucceeded = true
-                                }
-                                // Strict single-goal lock: once the requested action succeeds, STOP executing
-                                // any extra bundled actions returned by the model in the same response!
-                                if (isTerminalSuccess && !hasExplicitConnector(activePrompt)) {
-                                    break
-                                }
                             } else if (actName == "tap_text") {
                                 consecutiveFailures += 1
                                 executedLog.add("step $step: tap_text($targetPreview) -> text node not found in accessibility tree! If you SEE it anywhere in THIS liveFrame screenshot (even inside a website/WebView/game/icon), immediately call action='tap' with exact xNorm and yNorm from the 0..1000 ruler! Do NOT press random buttons and ONLY scroll if it is genuinely NOT visible in liveFrame.")
@@ -1702,7 +1676,6 @@ class NawaOverlayService : Service() {
                             if (hit != null) {
                                 stepExecutedCount += 1
                                 anyActionExecutedOverall = true
-                                anyTerminalActionSucceeded = true
                                 finalReply = "أضغط الآن على «$candidateBtn»."
                                 executedLog.add("step $step: exact_node_rescue($candidateBtn) -> ok")
                             }
@@ -1764,15 +1737,9 @@ class NawaOverlayService : Service() {
                         if (finalReply.isBlank()) finalReply = "تم تنفيذ الطلب بالفعل وتوقفت فوراً."
                         break
                     }
-                    val explicitMultiStep = hasExplicitConnector(activePrompt)
-                    // Strict hard-stop on success: once the requested non-chained action succeeded,
-                    // STOP immediately so Nawa can NEVER start extra steps or ruin what she just did!
-                    if (anyTerminalActionSucceeded && !explicitMultiStep && !stepNeedsSearchSubmit) {
-                        break
-                    }
                     // Strict stop-on-success: when the server marks done and an action already executed,
                     // STOP immediately unless a search box still needs its Enter/Search button tapped!
-                    if (serverDone && anyActionExecutedOverall && !stepNeedsSearchSubmit && !(explicitMultiStep && step == 1 && stepChangedApp)) {
+                    if (serverDone && anyActionExecutedOverall && !stepNeedsSearchSubmit && !(multiStepHint && step == 1 && stepChangedApp)) {
                         break
                     }
                     if (stepNeedsVerifyRetry && step < maxSteps && selfCorrectionsUsed < 1 && (stepNeedsSearchSubmit || !serverDone)) {
@@ -1795,11 +1762,11 @@ class NawaOverlayService : Service() {
                     }
                     if (stepExecutedCount == 0 && !canVisualRetry) break
                     // Stop cleanly the moment the server says the task is DONE!
-                    if (serverDone && !stepNeedsSearchSubmit && !canVisualRetry && !(explicitMultiStep && step == 1 && stepChangedApp)) break
+                    if (serverDone && !stepNeedsSearchSubmit && !canVisualRetry && !(multiStepHint && step == 1 && stepChangedApp)) break
                     val pureScrollOnly = (np.contains("انزل") || np.contains("مرر") || np.contains("اسحب") || np.contains("اطلع") || np.contains("لليمين") || np.contains("لليسار")) &&
                         !np.contains("اضغط") && !np.contains("دوس") && !np.contains("انقر") && !np.contains("اكبس") && !np.contains("ابحث") && !np.contains("افتح") && !np.contains("شغل")
                     val shouldContinueAfterScroll = stepDidScroll && !pureScrollOnly && !serverDone
-                    if (!canVisualRetry && !shouldContinueAfterScroll && serverDone && !(explicitMultiStep && step == 1 && stepChangedApp)) break
+                    if (!canVisualRetry && !shouldContinueAfterScroll && serverDone && !(multiStepHint && step == 1 && stepChangedApp)) break
                     if (step >= maxSteps) break
 
                     // Wait for the new app/screen to settle before Nawa takes the next closed-loop screenshot
@@ -2007,8 +1974,8 @@ class NawaOverlayService : Service() {
                 .put("userPrompt", userPrompt.take(240))
             val conn = (URL("${baseUrl}/api/skydive/refine-tap").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
-                connectTimeout = 4500
-                readTimeout = 9000
+                connectTimeout = 3500
+                readTimeout = 5000
                 doOutput = true
                 setRequestProperty("Content-Type", "application/json; charset=UTF-8")
             }
@@ -2021,7 +1988,7 @@ class NawaOverlayService : Service() {
                 val resp = JSONObject(body)
                 if (!resp.optBoolean("found", false)) return null
                 val conf = resp.optDouble("confidence", 0.0)
-                if (conf < 0.30) return null
+                if (conf < 0.45) return null
                 var lx = resp.optDouble("xNorm", Double.NaN)
                 var ly = resp.optDouble("yNorm", Double.NaN)
                 if (lx.isNaN() || ly.isNaN()) return null
