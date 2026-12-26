@@ -2143,7 +2143,14 @@ class NawaAccessibilityService : AccessibilityService() {
         return out
     }
 
-    private fun captureScreenshotOnce(maxW: Int, quality: Int, drawRuler: Boolean): Pair<String?, Int> {
+    private fun captureScreenshotOnce(
+        maxW: Int,
+        quality: Int,
+        drawRuler: Boolean,
+        nodesJson: JSONArray? = null,
+        screenW: Int = 0,
+        screenH: Int = 0
+    ): Pair<String?, Int> {
         val latch = CountDownLatch(1)
         val b64Ref = AtomicReference<String?>(null)
         val errRef = java.util.concurrent.atomic.AtomicInteger(0)
@@ -2173,7 +2180,9 @@ class NawaAccessibilityService : AccessibilityService() {
                                     val nh = (soft.height * (maxW.toFloat() / soft.width)).toInt().coerceAtLeast(1)
                                     Bitmap.createScaledBitmap(soft, maxW, nh, true)
                                 } else soft
-                                val calibrated = if (drawRuler) drawCoordinateRuler(resized) else resized
+                                val calibrated = if (drawRuler) {
+                                    NawaLiveScreenCapture.annotateBitmapForVision(resized, nodesJson, screenW, screenH)
+                                } else resized
                                 val out = ByteArrayOutputStream()
                                 calibrated.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(55, 90), out)
                                 b64Ref.set(Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP))
@@ -2206,7 +2215,14 @@ class NawaAccessibilityService : AccessibilityService() {
         return Pair(b64Ref.get(), errRef.get())
     }
 
-    fun captureScreenshotBase64(maxW: Int = 1080, quality: Int = 82, drawRuler: Boolean = true): String? {
+    fun captureScreenshotBase64(
+        maxW: Int = 1080,
+        quality: Int = 82,
+        drawRuler: Boolean = true,
+        nodesJson: JSONArray? = null,
+        screenW: Int = 0,
+        screenH: Int = 0
+    ): String? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             lastScreenshotStatus = "requires_android_11"
             return null
@@ -2216,11 +2232,11 @@ class NawaAccessibilityService : AccessibilityService() {
         if (elapsed in 0..1060L) {
             sleepQuietly(1090L - elapsed)
         }
-        var (b64, err) = captureScreenshotOnce(maxW, quality, drawRuler)
+        var (b64, err) = captureScreenshotOnce(maxW, quality, drawRuler, nodesJson, screenW, screenH)
         if (b64 == null && err == 3) {
             // ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT: wait and retry once
             sleepQuietly(1120L)
-            val retry = captureScreenshotOnce(maxW, quality, drawRuler)
+            val retry = captureScreenshotOnce(maxW, quality, drawRuler, nodesJson, screenW, screenH)
             b64 = retry.first
             err = retry.second
         }
@@ -3200,6 +3216,7 @@ class NawaOverlayService : Service() {
     @Volatile private var pendingSteerPrompt: String? = null
     @Volatile private var lastObservedPackage: String = ""
     @Volatile private var lastFrameSourceMode: String = "accessibility_snapshot"
+    @Volatile private var lastCapturedScreenSnap: JSONObject? = null
     @Volatile private var liveProjectionPromptedThisSession: Boolean = false
     @Volatile private var liveProjectionDeniedThisSession: Boolean = false
     private var isOverlayFocusable = false
@@ -4363,10 +4380,19 @@ class NawaOverlayService : Service() {
         if (hasConnector) return true
         // Single requests mentioning BOTH an app and an in-app verb (e.g. "في يوتيوب اضغطي على البحث")
         val hasActionVerb = p.contains("اضغط") || p.contains("دوس") || p.contains("اكتب") ||
-            p.contains("ابحث") || p.contains("انقر") || p.contains("اكبس") || p.contains("شغل")
+            p.contains("ابحث") || p.contains("دور") || p.contains("فتش") ||
+            p.contains("انقر") || p.contains("اكبس") || p.contains("شغل")
+        val isSearchAction = p.contains("ابحث") || p.contains("دور") || p.contains("فتش") ||
+            Regex("\\\\bsearch\\\\b", RegexOption.IGNORE_CASE).containsMatchIn(rawPrompt)
+        if (isSearchAction) return true
         val mentionsApp = p.contains("يوتيوب") || p.contains("متصفح") || p.contains("كروم") ||
             p.contains("بلاي") || p.contains("واتس") || p.contains("تلي") || p.contains("انستا") ||
             p.contains("تيك") || p.contains("فيس") || p.contains("ببجي") || p.contains("روبلوكس") ||
+            p.contains("كاميرا") || p.contains("معرض") || p.contains("صور") || p.contains("اعدادات") ||
+            p.contains("ضبط") || p.contains("منبه") || p.contains("ساعه") || p.contains("ملفات") ||
+            p.contains("خرائط") || p.contains("ملاحظات") || p.contains("رسائل") || p.contains("اتصال") ||
+            p.contains("هاتف") || p.contains("متجر") || p.contains("جوجل") || p.contains("قوقل") ||
+            p.contains("سبوتيفاي") || p.contains("ديسكورد") || p.contains("سناب") || p.contains("تويتر") ||
             p.contains("اللعبه") || p.contains("تطبيق")
         return hasActionVerb && mentionsApp
     }
@@ -4410,20 +4436,30 @@ class NawaOverlayService : Service() {
         }
     }
 
-    private fun captureScreenshotHidingOverlay(a11y: NawaAccessibilityService?): String? {
+    private fun captureScreenshotHidingOverlay(
+        a11y: NawaAccessibilityService?,
+        screenSnap: JSONObject? = null
+    ): String? {
         // Hide cursor visually WITHOUT detaching its WindowManager surface so Tap #1 renders instantly!
         NawaVisualCursor.setTemporarilyHidden(true)
+        val snapNodes = screenSnap?.optJSONArray("nodes")
+        val snapW = screenSnap?.optInt("screenWidth", 0) ?: 0
+        val snapH = screenSnap?.optInt("screenHeight", 0) ?: 0
         return try {
             // PRIMARY (TRUE SKYDIVE): Continuous MediaProjection VirtualDisplay live stream!
-            // Zero Accessibility takeScreenshot rate limits, instant clean 1080p frame even during live video/streams.
+            // Zero Accessibility takeScreenshot rate limits, instant clean 1080p frame annotated with 0..1000 ruler + #N SoM tags!
             if (NawaLiveScreenCapture.isActive()) {
                 val seqBeforeHide = NawaLiveScreenCapture.getLatestFrameSeq()
                 val liveShot = runWithOverlayHidden(120L) {
                     NawaLiveScreenCapture.captureFreshFrameBase64(
                         afterSeq = seqBeforeHide,
                         maxW = 1080,
-                        quality = 85,
-                        timeoutMs = 620L
+                        quality = 82,
+                        timeoutMs = 620L,
+                        nodesJson = snapNodes,
+                        screenW = snapW,
+                        screenH = snapH,
+                        drawOverlay = true
                     )
                 }
                 if (!liveShot.isNullOrBlank()) {
@@ -4431,18 +4467,18 @@ class NawaOverlayService : Service() {
                     return liveShot
                 }
             }
-            // FALLBACK: AccessibilityService.takeScreenshot() (Android 11+)
+            // FALLBACK: AccessibilityService.takeScreenshot() (Android 11+) with 0..1000 ruler + #N SoM tags!
             if (a11y == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
             lastFrameSourceMode = "accessibility_snapshot"
             var shot = runWithOverlayHidden(320L) {
-                a11y.captureScreenshotBase64(1080, 85, false)
+                a11y.captureScreenshotBase64(1080, 82, true, snapNodes, snapW, snapH)
             }
             var retries = 0
             while (shot.isNullOrBlank() && retries < 2 && a11y.lastScreenshotStatus != "requires_android_11") {
                 val delayMs = if (a11y.lastScreenshotStatus == "rate_limited") 1150L else 480L
                 try { Thread.sleep(delayMs) } catch (_: Throwable) {}
                 shot = runWithOverlayHidden(320L) {
-                    a11y.captureScreenshotBase64(1080, 85, false)
+                    a11y.captureScreenshotBase64(1080, 82, true, snapNodes, snapW, snapH)
                 }
                 retries++
             }
@@ -4539,9 +4575,10 @@ class NawaOverlayService : Service() {
                             cleanHistoryForStep.put(hItem)
                         }
                     }
+                    lastCapturedScreenSnap = screenSnap
                     val canCaptureLive = NawaLiveScreenCapture.isActive()
                     val wantsShot = (a11y != null || canCaptureLive) && (step >= 2 || needsScreenshotForPrompt(activePrompt, nodeCount, currentPkg))
-                    val shotB64 = if (wantsShot) captureScreenshotHidingOverlay(a11y) else null
+                    val shotB64 = if (wantsShot) captureScreenshotHidingOverlay(a11y, screenSnap) else null
                     val beforeVisualHash = if (canCaptureLive) NawaLiveScreenCapture.getLatestVisualHash() else 0L
                     if (shotB64.isNullOrBlank() && wantsShot) {
                         val reason = a11y?.lastScreenshotStatus ?: "no_capture"
@@ -5004,11 +5041,30 @@ class NawaOverlayService : Service() {
 
     private fun userExplicitlyAskedToLeaveCurrentApp(rawPrompt: String): Boolean {
         val p = normArabic(rawPrompt)
-        val hasLeaveVerb = Regex("(?:افتحي|افتح|ادخلي|ادخل|وديني|روح|روحي|انتقلي|انتقل|ثبتي|ثبت|حملي|حمل|نزلي|نزل|حدثي|حدث|الغاء تثبيت|احذفي|احذف|الاعدادات|اعدادات|الضبط|درج التطبيقات|قائمه التطبيقات|الشاشه الرئيسيه|الرئيسيه|المتصفح|متصفح|كروم|فايرفوكس|الويب|رابط|https?://|\\\\bopen\\\\b|\\\\blaunch\\\\b|\\\\binstall\\\\b|\\\\buninstall\\\\b|\\\\bsettings\\\\b|\\\\bbrowser\\\\b|\\\\bchrome\\\\b|\\\\bhome\\\\b)").containsMatchIn(p)
+        val hasLeaveVerb = Regex("(?:افتحي|افتح|شغلي|شغل|ادخلي|ادخل|وديني|روح|روحي|انتقلي|انتقل|حطي|حط|اظهري|اظهر|وريني|طلعي|طلع|ثبتي|ثبت|حملي|حمل|نزلي|نزل|حدثي|حدث|الغاء تثبيت|احذفي|احذف|الاعدادات|اعدادات|الضبط|درج التطبيقات|قائمه التطبيقات|الشاشه الرئيسيه|الرئيسيه|المتصفح|متصفح|كروم|فايرفوكس|الويب|رابط|https?://|\\\\bopen\\\\b|\\\\blaunch\\\\b|\\\\binstall\\\\b|\\\\buninstall\\\\b|\\\\bsettings\\\\b|\\\\bbrowser\\\\b|\\\\bchrome\\\\b|\\\\bhome\\\\b|\\\\bswitch\\\\b)").containsMatchIn(p)
         if (!hasLeaveVerb) return false
-        val isInAppOpen = Regex("(?:افتحي?|افتح)\\\\s+(?:ال)?(?:ملف|فيديو|مقطع|صوره|قائمه|خيار|زر|تبويب|اعداد|التعليقات|الوصف)").containsMatchIn(p)
-        if (isInAppOpen && !p.contains("متصفح") && !p.contains("كروم") && !p.contains("http")) return false
+        val isInAppOpen = Regex("(?:افتحي?|افتح|شغلي?|شغل)\\\\s+(?:ال)?(?:ملف|فيديو|مقطع|صوره|قائمه|خيار|زر|تبويب|اعداد|التعليقات|الوصف|اول|ثاني|ثالث|هذا|هذه)").containsMatchIn(p)
+        val namesSystemApp = Regex("(?:كاميرا|معرض|استوديو|صور|اعدادات|ضبط|منبه|ساعه|ملفات|حاسبه|هاتف|اتصال|رسائل|متجر|بلاي|متصفح|كروم|يوتيوب|واتس|انستا|تيك|تليجرام|تلجرام|سناب|تويتر|فيس|سبوتيفاي|ديسكورد|خرائط|جوجل|قوقل|ملاحظات|http)").containsMatchIn(p)
+        if (isInAppOpen && !namesSystemApp) return false
         return true
+    }
+
+    private fun resolveElementNodeCoords(act: JSONObject): Pair<Float, Float>? {
+        val elId = act.optInt("elementId", -1)
+        if (elId <= 0) return null
+        val snap = lastCapturedScreenSnap ?: return null
+        val nodes = snap.optJSONArray("nodes") ?: return null
+        for (i in 0 until nodes.length()) {
+            val n = nodes.optJSONObject(i) ?: continue
+            if (n.optInt("order", -1) == elId) {
+                val cx = n.optDouble("centerX", Double.NaN)
+                val cy = n.optDouble("centerY", Double.NaN)
+                if (!cx.isNaN() && !cy.isNaN() && cx > 0 && cy > 0) {
+                    return Pair(cx.toFloat(), cy.toFloat())
+                }
+            }
+        }
+        return null
     }
 
     private fun executeDeviceAction(act: JSONObject, userPrompt: String = lastUserPrompt): Boolean {
@@ -5039,6 +5095,27 @@ class NawaOverlayService : Service() {
                         }
                     }
                     val targetName = fallbackText.ifEmpty { pkg }
+                    // 1. DETERMINISTIC DIRECT LAUNCH FIRST (instant, zero random folder swiping!)
+                    if (pkg.isNotEmpty()) {
+                        val directIntent = packageManager.getLaunchIntentForPackage(pkg)
+                        if (directIntent != null) {
+                            directIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                            NawaVisualCursor.showStatus(this, "أفتح \${targetName.take(20)}...", 1100L)
+                            collapseDrawer()
+                            startActivity(directIntent)
+                            return true
+                        }
+                    }
+                    // 2. Smart installed-app alias/label lookup
+                    if (targetName.isNotEmpty()) {
+                        val launched = tryLaunchAnyApp(targetName)
+                        if (launched != null) {
+                            NawaVisualCursor.showStatus(this, "أفتح \${launched.take(20)}...", 1100L)
+                            collapseDrawer()
+                            return true
+                        }
+                    }
+                    // 3. Visual fallback ONLY if no installed package matched
                     if (a11y != null && targetName.isNotEmpty()) {
                         collapseDrawer()
                         val opened = runWithOverlayHidden(160L) { a11y.openAppVisuallyNow(targetName) }
@@ -5046,22 +5123,11 @@ class NawaOverlayService : Service() {
                             return true
                         }
                     }
-                    val intent = if (pkg.isNotEmpty()) packageManager.getLaunchIntentForPackage(pkg) else null
-                    if (intent != null) {
-                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        startActivity(intent)
-                        collapseDrawer()
-                        true
-                    } else if (targetName.isNotEmpty()) {
-                        val launched = tryLaunchAnyApp(targetName)
-                        if (launched != null) {
-                            collapseDrawer()
-                            true
-                        } else false
-                    } else false
+                    false
                 }
                 "launch_app" -> {
                     val name = act.optString("text", act.optString("packageName", "")).trim()
+                    val rawPkg = act.optString("packageName", "").trim()
                     if (wantsBrowser && !wantsApp) {
                         val siteUrl = resolveWebsiteUrl(name)
                         if (siteUrl != null) {
@@ -5070,6 +5136,26 @@ class NawaOverlayService : Service() {
                             return openBrowserOnly(siteUrl)
                         }
                     }
+                    // 1. Direct package intent if packageName supplied
+                    if (rawPkg.isNotEmpty()) {
+                        val directIntent = packageManager.getLaunchIntentForPackage(rawPkg)
+                        if (directIntent != null) {
+                            directIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                            collapseDrawer()
+                            startActivity(directIntent)
+                            return true
+                        }
+                    }
+                    // 2. Smart installed-app alias/label lookup (instant, deterministic!)
+                    if (name.isNotEmpty()) {
+                        val launched = tryLaunchAnyApp(name)
+                        if (launched != null) {
+                            NawaVisualCursor.showStatus(this, "أفتح \${launched.take(20)}...", 1100L)
+                            collapseDrawer()
+                            return true
+                        }
+                    }
+                    // 3. Visual fallback ONLY if direct lookup couldn't match
                     if (a11y != null && name.isNotEmpty()) {
                         collapseDrawer()
                         val opened = runWithOverlayHidden(160L) { a11y.openAppVisuallyNow(name) }
@@ -5077,11 +5163,7 @@ class NawaOverlayService : Service() {
                             return true
                         }
                     }
-                    val launched = if (name.isNotEmpty()) tryLaunchAnyApp(name) else null
-                    if (launched != null) {
-                        collapseDrawer()
-                        true
-                    } else false
+                    false
                 }
                 "open_app_drawer" -> {
                     NawaVisualCursor.showStatus(this, "أفتح قائمة التطبيقات", 1400L)
@@ -5162,8 +5244,13 @@ class NawaOverlayService : Service() {
                 "tap", "double_tap", "long_press" -> {
                     if (a11y != null) {
                         val (rw, rh) = a11y.getRealScreenSize()
-                        val x = resolveCoord(act.optDouble("x", Double.NaN), act.optDouble("xNorm", Double.NaN), rw)
-                        val y = resolveCoord(act.optDouble("y", Double.NaN), act.optDouble("yNorm", Double.NaN), rh)
+                        val elHit = resolveElementNodeCoords(act)
+                        var x = resolveCoord(act.optDouble("x", Double.NaN), act.optDouble("xNorm", Double.NaN), rw)
+                        var y = resolveCoord(act.optDouble("y", Double.NaN), act.optDouble("yNorm", Double.NaN), rh)
+                        if (elHit != null && (x < 0f || y < 0f || act.optInt("elementId", -1) > 0)) {
+                            x = elHit.first
+                            y = elHit.second
+                        }
                         val holdDur = act.optLong("durationMs", 780L).coerceIn(600L, 3500L)
                         runWithOverlayHidden(150L) {
                             if (x >= 0f && y >= 0f) {
@@ -5595,17 +5682,17 @@ class NawaOverlayService : Service() {
                         return if (openBrowserOnly(siteUrl)) "تم فتح موقع «$rawTarget» في المتصفح." else "تعذر فتح المتصفح."
                     }
                 }
+                val launched = tryLaunchAnyApp(rawTarget)
+                if (launched != null) {
+                    collapseDrawer()
+                    return "تم فتح «$launched»."
+                }
                 if (a11y != null) {
                     collapseDrawer()
                     val opened = runWithOverlayHidden(140L) { a11y.openAppVisuallyNow(rawTarget) }
                     if (opened != null) {
                         return "تم فتح «$opened»."
                     }
-                }
-                val launched = tryLaunchAnyApp(rawTarget)
-                if (launched != null) {
-                    collapseDrawer()
-                    return "تم فتح «$launched»."
                 }
                 val siteFallback = resolveWebsiteUrl(rawTarget)
                 if (siteFallback != null) {
@@ -5638,17 +5725,17 @@ class NawaOverlayService : Service() {
                         return if (openBrowserOnly(siteUrl)) "تم فتح موقع «$cleaned» في المتصفح." else "تعذر فتح المتصفح."
                     }
                 } else {
+                    val launched = tryLaunchAnyApp(cleaned)
+                    if (launched != null) {
+                        collapseDrawer()
+                        return "تم فتح «$launched»."
+                    }
                     if (a11y != null) {
                         collapseDrawer()
                         val opened = runWithOverlayHidden(140L) { a11y.openAppVisuallyNow(cleaned) }
                         if (opened != null) {
                             return "تم فتح «$opened»."
                         }
-                    }
-                    val launched = tryLaunchAnyApp(cleaned)
-                    if (launched != null) {
-                        collapseDrawer()
-                        return "تم فتح «$launched»."
                     }
                 }
             }
@@ -6014,7 +6101,12 @@ class NawaOverlayService : Service() {
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.DashPathEffect
+import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
@@ -6025,6 +6117,7 @@ import android.os.HandlerThread
 import android.util.Base64
 import android.util.DisplayMetrics
 import android.view.WindowManager
+import org.json.JSONArray
 import java.io.ByteArrayOutputStream
 import kotlin.math.abs
 
@@ -6170,14 +6263,138 @@ object NawaLiveScreenCapture {
     }
 
     /**
+     * Skydive Vision Annotator: draws a clean semi-transparent 0..1000 coordinate ruler on the edges
+     * plus crisp Set-of-Mark (#N) numbered bounding boxes over key interactive accessibility nodes.
+     * Only ever modifies the copy sent to the AI model; the user's real screen stays 100% untouched.
+     */
+    fun annotateBitmapForVision(
+        src: Bitmap,
+        nodes: JSONArray? = null,
+        screenWidth: Int = 0,
+        screenHeight: Int = 0
+    ): Bitmap {
+        val out = try { src.copy(Bitmap.Config.ARGB_8888, true) } catch (_: Throwable) { null } ?: return src
+        val w = out.width.toFloat()
+        val h = out.height.toFloat()
+        val canvas = Canvas(out)
+
+        // 1. Subtle 0..1000 coordinate ruler (edge ticks every 100 + very faint dashed hairlines at 250/500/750)
+        val dashedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(46, 45, 212, 191)
+            strokeWidth = 1.2f
+            pathEffect = DashPathEffect(floatArrayOf(10f, 10f), 0f)
+        }
+        val tickBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(175, 15, 23, 42)
+        }
+        val tickTxtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(245, 94, 234, 212)
+            textSize = (w * 0.020f).coerceIn(12f, 20f)
+            isFakeBoldText = true
+            textAlign = Paint.Align.CENTER
+        }
+        for (gv in intArrayOf(250, 500, 750)) {
+            val gx = w * (gv / 1000f)
+            val gy = h * (gv / 1000f)
+            canvas.drawLine(gx, 0f, gx, h, dashedPaint)
+            canvas.drawLine(0f, gy, w, gy, dashedPaint)
+        }
+        val tw = (w * 0.042f).coerceIn(32f, 46f)
+        val th = (w * 0.022f).coerceIn(16f, 22f)
+        for (tv in intArrayOf(100, 200, 300, 400, 500, 600, 700, 800, 900)) {
+            val fx = w * (tv / 1000f)
+            val fy = h * (tv / 1000f)
+            canvas.drawRect(fx - tw / 2f, 0f, fx + tw / 2f, th, tickBgPaint)
+            canvas.drawText(tv.toString(), fx, th - 4f, tickTxtPaint)
+            canvas.drawRect(0f, fy - th / 2f, tw, fy + th / 2f, tickBgPaint)
+            canvas.drawText(tv.toString(), tw / 2f, fy + th * 0.25f, tickTxtPaint)
+        }
+
+        // 2. Set-of-Mark (#N) numbered boxes for interactive nodes (matches screenSnapshot.nodes order!)
+        if (nodes != null && nodes.length() > 0 && screenWidth > 0 && screenHeight > 0) {
+            val sx = w / screenWidth.toFloat()
+            val sy = h / screenHeight.toFloat()
+            val boxRegex = Regex("\\\\[(\\\\d+),(\\\\d+)\\\\]\\\\[(\\\\d+),(\\\\d+)\\\\]")
+            val placedBadges = mutableListOf<RectF>()
+            val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = (w * 0.0028f).coerceIn(1.8f, 3.2f)
+            }
+            val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+            }
+            val badgeTxtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                textSize = (w * 0.021f).coerceIn(13f, 22f)
+                isFakeBoldText = true
+                textAlign = Paint.Align.CENTER
+            }
+            var drawnCount = 0
+            for (i in 0 until nodes.length()) {
+                if (drawnCount >= 36) break
+                val n = nodes.optJSONObject(i) ?: continue
+                val clickable = n.optBoolean("clickable", false)
+                val editable = n.optBoolean("editable", false)
+                val longClickable = n.optBoolean("longClickable", false)
+                val role = n.optString("role", "")
+                if (!clickable && !editable && !longClickable && role != "search_box" && role != "card_or_video") {
+                    continue
+                }
+                val order = n.optInt("order", i + 1)
+                val boundsStr = n.optString("bounds", "")
+                val m = boxRegex.find(boundsStr) ?: continue
+                val left = (m.groupValues[1].toFloat() * sx).coerceIn(0f, w)
+                val top = (m.groupValues[2].toFloat() * sy).coerceIn(0f, h)
+                val right = (m.groupValues[3].toFloat() * sx).coerceIn(0f, w)
+                val bottom = (m.groupValues[4].toFloat() * sy).coerceIn(0f, h)
+                val bw = right - left
+                val bh = bottom - top
+                if (bw < 18f || bh < 18f || (bw > w * 0.96f && bh > h * 0.85f)) continue
+
+                val label = order.toString()
+                val padX = (w * 0.008f).coerceIn(6f, 10f)
+                val badgeW = (badgeTxtPaint.measureText(label) + padX * 2f).coerceAtLeast(22f)
+                val badgeH = (badgeTxtPaint.textSize + 7f).coerceAtLeast(18f)
+                val bx = left.coerceIn(0f, (w - badgeW).coerceAtLeast(0f))
+                val by = top.coerceIn(0f, (h - badgeH).coerceAtLeast(0f))
+                val badgeRect = RectF(bx, by, bx + badgeW, by + badgeH)
+                if (placedBadges.any { RectF.intersects(it, badgeRect) }) continue
+                placedBadges.add(badgeRect)
+
+                val strokeCol = when {
+                    editable || role == "search_box" -> Color.argb(230, 245, 158, 11)
+                    role == "card_or_video" -> Color.argb(210, 16, 185, 129)
+                    else -> Color.argb(215, 6, 182, 212)
+                }
+                val bgCol = when {
+                    editable || role == "search_box" -> Color.argb(235, 180, 83, 9)
+                    role == "card_or_video" -> Color.argb(230, 4, 120, 87)
+                    else -> Color.argb(230, 14, 116, 144)
+                }
+                boxPaint.color = strokeCol
+                badgeBgPaint.color = bgCol
+                canvas.drawRoundRect(RectF(left, top, right, bottom), 6f, 6f, boxPaint)
+                canvas.drawRoundRect(badgeRect, 5f, 5f, badgeBgPaint)
+                canvas.drawText(label, badgeRect.centerX(), badgeRect.bottom - 5f, badgeTxtPaint)
+                drawnCount++
+            }
+        }
+        return out
+    }
+
+    /**
      * Waits for a fresh live frame newer than \`afterSeq\` (or returns latest live frame if fresh enough)
-     * and encodes it as a crisp JPEG Base64 string.
+     * and encodes it as a crisp JPEG Base64 string (optionally annotated with 0..1000 ruler + #N SoM tags).
      */
     fun captureFreshFrameBase64(
         afterSeq: Long = -1L,
         maxW: Int = 1080,
         quality: Int = 85,
-        timeoutMs: Long = 650L
+        timeoutMs: Long = 650L,
+        nodesJson: JSONArray? = null,
+        screenW: Int = 0,
+        screenH: Int = 0,
+        drawOverlay: Boolean = true
     ): String? {
         if (!isActive()) return null
         val deadline = System.currentTimeMillis() + timeoutMs.coerceIn(120L, 2000L)
@@ -6211,7 +6428,7 @@ object NawaLiveScreenCapture {
         return try {
             val now = System.currentTimeMillis()
             val cached = lastEncodedB64
-            if (pickedSeq == lastEncodedSeq && cached != null && (now - lastEncodeMs) < 160L) {
+            if (!drawOverlay && pickedSeq == lastEncodedSeq && cached != null && (now - lastEncodeMs) < 160L) {
                 raw.recycle()
                 return cached
             }
@@ -6223,13 +6440,22 @@ object NawaLiveScreenCapture {
             } else {
                 raw
             }
+            val finalBmp = if (drawOverlay) {
+                val annotated = annotateBitmapForVision(scaled, nodesJson, screenW, screenH)
+                if (annotated !== scaled) scaled.recycle()
+                annotated
+            } else {
+                scaled
+            }
             val out = ByteArrayOutputStream()
-            scaled.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(60, 95), out)
-            scaled.recycle()
+            finalBmp.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(60, 95), out)
+            finalBmp.recycle()
             val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-            lastEncodedB64 = b64
-            lastEncodedSeq = pickedSeq
-            lastEncodeMs = now
+            if (!drawOverlay) {
+                lastEncodedB64 = b64
+                lastEncodedSeq = pickedSeq
+                lastEncodeMs = now
+            }
             b64
         } catch (_: Throwable) {
             try { if (!raw.isRecycled) raw.recycle() } catch (_: Throwable) {}

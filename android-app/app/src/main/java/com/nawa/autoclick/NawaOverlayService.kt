@@ -74,6 +74,7 @@ class NawaOverlayService : Service() {
     @Volatile private var pendingSteerPrompt: String? = null
     @Volatile private var lastObservedPackage: String = ""
     @Volatile private var lastFrameSourceMode: String = "accessibility_snapshot"
+    @Volatile private var lastCapturedScreenSnap: JSONObject? = null
     @Volatile private var liveProjectionPromptedThisSession: Boolean = false
     @Volatile private var liveProjectionDeniedThisSession: Boolean = false
     private var isOverlayFocusable = false
@@ -1237,10 +1238,19 @@ class NawaOverlayService : Service() {
         if (hasConnector) return true
         // Single requests mentioning BOTH an app and an in-app verb (e.g. "في يوتيوب اضغطي على البحث")
         val hasActionVerb = p.contains("اضغط") || p.contains("دوس") || p.contains("اكتب") ||
-            p.contains("ابحث") || p.contains("انقر") || p.contains("اكبس") || p.contains("شغل")
+            p.contains("ابحث") || p.contains("دور") || p.contains("فتش") ||
+            p.contains("انقر") || p.contains("اكبس") || p.contains("شغل")
+        val isSearchAction = p.contains("ابحث") || p.contains("دور") || p.contains("فتش") ||
+            Regex("\\bsearch\\b", RegexOption.IGNORE_CASE).containsMatchIn(rawPrompt)
+        if (isSearchAction) return true
         val mentionsApp = p.contains("يوتيوب") || p.contains("متصفح") || p.contains("كروم") ||
             p.contains("بلاي") || p.contains("واتس") || p.contains("تلي") || p.contains("انستا") ||
             p.contains("تيك") || p.contains("فيس") || p.contains("ببجي") || p.contains("روبلوكس") ||
+            p.contains("كاميرا") || p.contains("معرض") || p.contains("صور") || p.contains("اعدادات") ||
+            p.contains("ضبط") || p.contains("منبه") || p.contains("ساعه") || p.contains("ملفات") ||
+            p.contains("خرائط") || p.contains("ملاحظات") || p.contains("رسائل") || p.contains("اتصال") ||
+            p.contains("هاتف") || p.contains("متجر") || p.contains("جوجل") || p.contains("قوقل") ||
+            p.contains("سبوتيفاي") || p.contains("ديسكورد") || p.contains("سناب") || p.contains("تويتر") ||
             p.contains("اللعبه") || p.contains("تطبيق")
         return hasActionVerb && mentionsApp
     }
@@ -1284,20 +1294,30 @@ class NawaOverlayService : Service() {
         }
     }
 
-    private fun captureScreenshotHidingOverlay(a11y: NawaAccessibilityService?): String? {
+    private fun captureScreenshotHidingOverlay(
+        a11y: NawaAccessibilityService?,
+        screenSnap: JSONObject? = null
+    ): String? {
         // Hide cursor visually WITHOUT detaching its WindowManager surface so Tap #1 renders instantly!
         NawaVisualCursor.setTemporarilyHidden(true)
+        val snapNodes = screenSnap?.optJSONArray("nodes")
+        val snapW = screenSnap?.optInt("screenWidth", 0) ?: 0
+        val snapH = screenSnap?.optInt("screenHeight", 0) ?: 0
         return try {
             // PRIMARY (TRUE SKYDIVE): Continuous MediaProjection VirtualDisplay live stream!
-            // Zero Accessibility takeScreenshot rate limits, instant clean 1080p frame even during live video/streams.
+            // Zero Accessibility takeScreenshot rate limits, instant clean 1080p frame annotated with 0..1000 ruler + #N SoM tags!
             if (NawaLiveScreenCapture.isActive()) {
                 val seqBeforeHide = NawaLiveScreenCapture.getLatestFrameSeq()
                 val liveShot = runWithOverlayHidden(120L) {
                     NawaLiveScreenCapture.captureFreshFrameBase64(
                         afterSeq = seqBeforeHide,
                         maxW = 1080,
-                        quality = 85,
-                        timeoutMs = 620L
+                        quality = 82,
+                        timeoutMs = 620L,
+                        nodesJson = snapNodes,
+                        screenW = snapW,
+                        screenH = snapH,
+                        drawOverlay = true
                     )
                 }
                 if (!liveShot.isNullOrBlank()) {
@@ -1305,18 +1325,18 @@ class NawaOverlayService : Service() {
                     return liveShot
                 }
             }
-            // FALLBACK: AccessibilityService.takeScreenshot() (Android 11+)
+            // FALLBACK: AccessibilityService.takeScreenshot() (Android 11+) with 0..1000 ruler + #N SoM tags!
             if (a11y == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
             lastFrameSourceMode = "accessibility_snapshot"
             var shot = runWithOverlayHidden(320L) {
-                a11y.captureScreenshotBase64(1080, 85, false)
+                a11y.captureScreenshotBase64(1080, 82, true, snapNodes, snapW, snapH)
             }
             var retries = 0
             while (shot.isNullOrBlank() && retries < 2 && a11y.lastScreenshotStatus != "requires_android_11") {
                 val delayMs = if (a11y.lastScreenshotStatus == "rate_limited") 1150L else 480L
                 try { Thread.sleep(delayMs) } catch (_: Throwable) {}
                 shot = runWithOverlayHidden(320L) {
-                    a11y.captureScreenshotBase64(1080, 85, false)
+                    a11y.captureScreenshotBase64(1080, 82, true, snapNodes, snapW, snapH)
                 }
                 retries++
             }
@@ -1413,9 +1433,10 @@ class NawaOverlayService : Service() {
                             cleanHistoryForStep.put(hItem)
                         }
                     }
+                    lastCapturedScreenSnap = screenSnap
                     val canCaptureLive = NawaLiveScreenCapture.isActive()
                     val wantsShot = (a11y != null || canCaptureLive) && (step >= 2 || needsScreenshotForPrompt(activePrompt, nodeCount, currentPkg))
-                    val shotB64 = if (wantsShot) captureScreenshotHidingOverlay(a11y) else null
+                    val shotB64 = if (wantsShot) captureScreenshotHidingOverlay(a11y, screenSnap) else null
                     val beforeVisualHash = if (canCaptureLive) NawaLiveScreenCapture.getLatestVisualHash() else 0L
                     if (shotB64.isNullOrBlank() && wantsShot) {
                         val reason = a11y?.lastScreenshotStatus ?: "no_capture"
@@ -1878,11 +1899,30 @@ class NawaOverlayService : Service() {
 
     private fun userExplicitlyAskedToLeaveCurrentApp(rawPrompt: String): Boolean {
         val p = normArabic(rawPrompt)
-        val hasLeaveVerb = Regex("(?:افتحي|افتح|ادخلي|ادخل|وديني|روح|روحي|انتقلي|انتقل|ثبتي|ثبت|حملي|حمل|نزلي|نزل|حدثي|حدث|الغاء تثبيت|احذفي|احذف|الاعدادات|اعدادات|الضبط|درج التطبيقات|قائمه التطبيقات|الشاشه الرئيسيه|الرئيسيه|المتصفح|متصفح|كروم|فايرفوكس|الويب|رابط|https?://|\\bopen\\b|\\blaunch\\b|\\binstall\\b|\\buninstall\\b|\\bsettings\\b|\\bbrowser\\b|\\bchrome\\b|\\bhome\\b)").containsMatchIn(p)
+        val hasLeaveVerb = Regex("(?:افتحي|افتح|شغلي|شغل|ادخلي|ادخل|وديني|روح|روحي|انتقلي|انتقل|حطي|حط|اظهري|اظهر|وريني|طلعي|طلع|ثبتي|ثبت|حملي|حمل|نزلي|نزل|حدثي|حدث|الغاء تثبيت|احذفي|احذف|الاعدادات|اعدادات|الضبط|درج التطبيقات|قائمه التطبيقات|الشاشه الرئيسيه|الرئيسيه|المتصفح|متصفح|كروم|فايرفوكس|الويب|رابط|https?://|\\bopen\\b|\\blaunch\\b|\\binstall\\b|\\buninstall\\b|\\bsettings\\b|\\bbrowser\\b|\\bchrome\\b|\\bhome\\b|\\bswitch\\b)").containsMatchIn(p)
         if (!hasLeaveVerb) return false
-        val isInAppOpen = Regex("(?:افتحي?|افتح)\\s+(?:ال)?(?:ملف|فيديو|مقطع|صوره|قائمه|خيار|زر|تبويب|اعداد|التعليقات|الوصف)").containsMatchIn(p)
-        if (isInAppOpen && !p.contains("متصفح") && !p.contains("كروم") && !p.contains("http")) return false
+        val isInAppOpen = Regex("(?:افتحي?|افتح|شغلي?|شغل)\\s+(?:ال)?(?:ملف|فيديو|مقطع|صوره|قائمه|خيار|زر|تبويب|اعداد|التعليقات|الوصف|اول|ثاني|ثالث|هذا|هذه)").containsMatchIn(p)
+        val namesSystemApp = Regex("(?:كاميرا|معرض|استوديو|صور|اعدادات|ضبط|منبه|ساعه|ملفات|حاسبه|هاتف|اتصال|رسائل|متجر|بلاي|متصفح|كروم|يوتيوب|واتس|انستا|تيك|تليجرام|تلجرام|سناب|تويتر|فيس|سبوتيفاي|ديسكورد|خرائط|جوجل|قوقل|ملاحظات|http)").containsMatchIn(p)
+        if (isInAppOpen && !namesSystemApp) return false
         return true
+    }
+
+    private fun resolveElementNodeCoords(act: JSONObject): Pair<Float, Float>? {
+        val elId = act.optInt("elementId", -1)
+        if (elId <= 0) return null
+        val snap = lastCapturedScreenSnap ?: return null
+        val nodes = snap.optJSONArray("nodes") ?: return null
+        for (i in 0 until nodes.length()) {
+            val n = nodes.optJSONObject(i) ?: continue
+            if (n.optInt("order", -1) == elId) {
+                val cx = n.optDouble("centerX", Double.NaN)
+                val cy = n.optDouble("centerY", Double.NaN)
+                if (!cx.isNaN() && !cy.isNaN() && cx > 0 && cy > 0) {
+                    return Pair(cx.toFloat(), cy.toFloat())
+                }
+            }
+        }
+        return null
     }
 
     private fun executeDeviceAction(act: JSONObject, userPrompt: String = lastUserPrompt): Boolean {
@@ -1913,6 +1953,27 @@ class NawaOverlayService : Service() {
                         }
                     }
                     val targetName = fallbackText.ifEmpty { pkg }
+                    // 1. DETERMINISTIC DIRECT LAUNCH FIRST (instant, zero random folder swiping!)
+                    if (pkg.isNotEmpty()) {
+                        val directIntent = packageManager.getLaunchIntentForPackage(pkg)
+                        if (directIntent != null) {
+                            directIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                            NawaVisualCursor.showStatus(this, "أفتح ${targetName.take(20)}...", 1100L)
+                            collapseDrawer()
+                            startActivity(directIntent)
+                            return true
+                        }
+                    }
+                    // 2. Smart installed-app alias/label lookup
+                    if (targetName.isNotEmpty()) {
+                        val launched = tryLaunchAnyApp(targetName)
+                        if (launched != null) {
+                            NawaVisualCursor.showStatus(this, "أفتح ${launched.take(20)}...", 1100L)
+                            collapseDrawer()
+                            return true
+                        }
+                    }
+                    // 3. Visual fallback ONLY if no installed package matched
                     if (a11y != null && targetName.isNotEmpty()) {
                         collapseDrawer()
                         val opened = runWithOverlayHidden(160L) { a11y.openAppVisuallyNow(targetName) }
@@ -1920,22 +1981,11 @@ class NawaOverlayService : Service() {
                             return true
                         }
                     }
-                    val intent = if (pkg.isNotEmpty()) packageManager.getLaunchIntentForPackage(pkg) else null
-                    if (intent != null) {
-                        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        startActivity(intent)
-                        collapseDrawer()
-                        true
-                    } else if (targetName.isNotEmpty()) {
-                        val launched = tryLaunchAnyApp(targetName)
-                        if (launched != null) {
-                            collapseDrawer()
-                            true
-                        } else false
-                    } else false
+                    false
                 }
                 "launch_app" -> {
                     val name = act.optString("text", act.optString("packageName", "")).trim()
+                    val rawPkg = act.optString("packageName", "").trim()
                     if (wantsBrowser && !wantsApp) {
                         val siteUrl = resolveWebsiteUrl(name)
                         if (siteUrl != null) {
@@ -1944,6 +1994,26 @@ class NawaOverlayService : Service() {
                             return openBrowserOnly(siteUrl)
                         }
                     }
+                    // 1. Direct package intent if packageName supplied
+                    if (rawPkg.isNotEmpty()) {
+                        val directIntent = packageManager.getLaunchIntentForPackage(rawPkg)
+                        if (directIntent != null) {
+                            directIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                            collapseDrawer()
+                            startActivity(directIntent)
+                            return true
+                        }
+                    }
+                    // 2. Smart installed-app alias/label lookup (instant, deterministic!)
+                    if (name.isNotEmpty()) {
+                        val launched = tryLaunchAnyApp(name)
+                        if (launched != null) {
+                            NawaVisualCursor.showStatus(this, "أفتح ${launched.take(20)}...", 1100L)
+                            collapseDrawer()
+                            return true
+                        }
+                    }
+                    // 3. Visual fallback ONLY if direct lookup couldn't match
                     if (a11y != null && name.isNotEmpty()) {
                         collapseDrawer()
                         val opened = runWithOverlayHidden(160L) { a11y.openAppVisuallyNow(name) }
@@ -1951,11 +2021,7 @@ class NawaOverlayService : Service() {
                             return true
                         }
                     }
-                    val launched = if (name.isNotEmpty()) tryLaunchAnyApp(name) else null
-                    if (launched != null) {
-                        collapseDrawer()
-                        true
-                    } else false
+                    false
                 }
                 "open_app_drawer" -> {
                     NawaVisualCursor.showStatus(this, "أفتح قائمة التطبيقات", 1400L)
@@ -2036,8 +2102,13 @@ class NawaOverlayService : Service() {
                 "tap", "double_tap", "long_press" -> {
                     if (a11y != null) {
                         val (rw, rh) = a11y.getRealScreenSize()
-                        val x = resolveCoord(act.optDouble("x", Double.NaN), act.optDouble("xNorm", Double.NaN), rw)
-                        val y = resolveCoord(act.optDouble("y", Double.NaN), act.optDouble("yNorm", Double.NaN), rh)
+                        val elHit = resolveElementNodeCoords(act)
+                        var x = resolveCoord(act.optDouble("x", Double.NaN), act.optDouble("xNorm", Double.NaN), rw)
+                        var y = resolveCoord(act.optDouble("y", Double.NaN), act.optDouble("yNorm", Double.NaN), rh)
+                        if (elHit != null && (x < 0f || y < 0f || act.optInt("elementId", -1) > 0)) {
+                            x = elHit.first
+                            y = elHit.second
+                        }
                         val holdDur = act.optLong("durationMs", 780L).coerceIn(600L, 3500L)
                         runWithOverlayHidden(150L) {
                             if (x >= 0f && y >= 0f) {
@@ -2469,17 +2540,17 @@ class NawaOverlayService : Service() {
                         return if (openBrowserOnly(siteUrl)) "تم فتح موقع «$rawTarget» في المتصفح." else "تعذر فتح المتصفح."
                     }
                 }
+                val launched = tryLaunchAnyApp(rawTarget)
+                if (launched != null) {
+                    collapseDrawer()
+                    return "تم فتح «$launched»."
+                }
                 if (a11y != null) {
                     collapseDrawer()
                     val opened = runWithOverlayHidden(140L) { a11y.openAppVisuallyNow(rawTarget) }
                     if (opened != null) {
                         return "تم فتح «$opened»."
                     }
-                }
-                val launched = tryLaunchAnyApp(rawTarget)
-                if (launched != null) {
-                    collapseDrawer()
-                    return "تم فتح «$launched»."
                 }
                 val siteFallback = resolveWebsiteUrl(rawTarget)
                 if (siteFallback != null) {
@@ -2512,17 +2583,17 @@ class NawaOverlayService : Service() {
                         return if (openBrowserOnly(siteUrl)) "تم فتح موقع «$cleaned» في المتصفح." else "تعذر فتح المتصفح."
                     }
                 } else {
+                    val launched = tryLaunchAnyApp(cleaned)
+                    if (launched != null) {
+                        collapseDrawer()
+                        return "تم فتح «$launched»."
+                    }
                     if (a11y != null) {
                         collapseDrawer()
                         val opened = runWithOverlayHidden(140L) { a11y.openAppVisuallyNow(cleaned) }
                         if (opened != null) {
                             return "تم فتح «$opened»."
                         }
-                    }
-                    val launched = tryLaunchAnyApp(cleaned)
-                    if (launched != null) {
-                        collapseDrawer()
-                        return "تم فتح «$launched»."
                     }
                 }
             }

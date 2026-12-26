@@ -2630,10 +2630,11 @@ async function createApp() {
             description:
               'status | read_screen | screenshot | tap | tap_text | double_tap | long_press | swipe | scroll_down | scroll_up | scroll_left | scroll_right | text | submit | search_key | search | key | launch | launch_app | open_app_drawer | open_browser | open_settings | quick_settings | lock_screen | open_url | uninstall | app_info | wait. داخل المواقع وصفحات الويب و WebView والألعاب والأيقونات والأزرار الصغيرة (مثل «داكن» أو «EN» أو «فتح ملف») أو أي فيديو/شورتس، استخدمي action="tap" مع xNorm و yNorm (0..1000) مباشرة! متى تستخدمين long_press: لنسخ أو تحديد نص، فتح قائمة خيارات رسالة، نقل/إزالة/معلومات أيقونة، حفظ صورة، أو الضغط المستمر. استخدمي submit أو search_key للضغط على زر العدسة/البحث.',
           },
-          x: { type: Type.NUMBER, description: 'الإحداثي الأفقي بالبكسل للضغط أو بداية السحب (أو استخدمي xNorm من 0 إلى 1000 بدلاً منه)' },
-          y: { type: Type.NUMBER, description: 'الإحداثي العمودي بالبكسل للضغط أو بداية السحب (أو استخدمي yNorm من 0 إلى 1000 بدلاً منه)' },
-          xNorm: { type: Type.NUMBER, description: 'إلزامي عند رؤية العنصر! الإحداثي الأفقي النسبي من 0 (يسار الصورة) إلى 1000 (يمين الصورة) في منتصف العنصر تماماً!' },
-          yNorm: { type: Type.NUMBER, description: 'إلزامي عند رؤية العنصر! الإحداثي العمودي النسبي من 0 (أعلى الصورة) إلى 1000 (أسفل الصورة) في منتصف العنصر تماماً!' },
+          elementId: { type: Type.NUMBER, description: 'الأدق للعناصر المعنونة! رقم العنصر (#1, #2, ...) الظاهر في المربع الملوّن على لقطة الشاشة وفي قائمة screenSnapshot.nodes.' },
+          x: { type: Type.NUMBER, description: 'الإحداثي الأفقي بالبكسل للضغط أو بداية السحب (أو استخدمي elementId أو xNorm من 0 إلى 1000)' },
+          y: { type: Type.NUMBER, description: 'الإحداثي العمودي بالبكسل للضغط أو بداية السحب (أو استخدمي elementId أو yNorm من 0 إلى 1000)' },
+          xNorm: { type: Type.NUMBER, description: 'إلزامي عند رؤية عنصر غير مرقّم (مثل WebView/فيديو/لعبة)! الإحداثي الأفقي النسبي من 0 (يسار الصورة) إلى 1000 (يمين الصورة) المقروء من المسطرة المرسومة أعلى الصورة!' },
+          yNorm: { type: Type.NUMBER, description: 'إلزامي عند رؤية عنصر غير مرقّم (مثل WebView/فيديو/لعبة)! الإحداثي العمودي النسبي من 0 (أعلى الصورة) إلى 1000 (أسفل الصورة) المقروء من المسطرة المرسومة يسار الصورة!' },
           x2: { type: Type.NUMBER, description: 'الإحداثي الأفقي بالبكسل لنهاية السحب' },
           y2: { type: Type.NUMBER, description: 'الإحداثي العمودي بالبكسل لنهاية السحب' },
           x2Norm: { type: Type.NUMBER, description: 'الإحداثي الأفقي النسبي (0..1000) لنهاية السحب' },
@@ -2681,10 +2682,11 @@ async function createApp() {
           description:
             'tap | tap_text | double_tap | long_press | swipe | scroll_down | scroll_up | scroll_left | scroll_right | text | submit | search_key | search | key | wait. ممنوع تماماً open_browser أو open_url أو launch أو launch_app أو uninstall أو open_settings!',
         },
+        elementId: { type: Type.NUMBER, description: 'الأدق! رقم العنصر (#1, #2, ...) المرسوم في المربع الملوّن على الصورة وفي screenSnapshot.nodes' },
         x: { type: Type.NUMBER },
         y: { type: Type.NUMBER },
-        xNorm: { type: Type.NUMBER, description: 'إلزامي عند رؤية العنصر! من 0 (يسار الصورة) إلى 1000 (يمين الصورة)' },
-        yNorm: { type: Type.NUMBER, description: 'إلزامي عند رؤية العنصر! من 0 (أعلى الصورة) إلى 1000 (أسفل الصورة)' },
+        xNorm: { type: Type.NUMBER, description: 'من 0 (يسار الصورة) إلى 1000 (يمين الصورة) المقروء من المسطرة أعلى الصورة' },
+        yNorm: { type: Type.NUMBER, description: 'من 0 (أعلى الصورة) إلى 1000 (أسفل الصورة) المقروء من المسطرة يسار الصورة' },
         x2Norm: { type: Type.NUMBER },
         y2Norm: { type: Type.NUMBER },
         durationMs: { type: Type.NUMBER },
@@ -4117,18 +4119,36 @@ async function createApp() {
         .replace(/[\u064B-\u0652]/g, '')
         .trim();
       const skydiveExplicitlyLeavesApp =
-        /(?:افتحي|افتح|ادخلي|ادخل|وديني|روح|روحي|انتقلي|انتقل|ثبتي|ثبت|حملي|حمل|نزلي|نزل|حدثي|حدث|الغاء\s*تثبيت|احذفي|احذف|الاعدادات|اعدادات|الضبط|درج\s*التطبيقات|قائمه\s*التطبيقات|الشاشه\s*الرئيسيه|الرئيسيه|المتصفح|متصفح|كروم|فايرفوكس|الويب|رابط|موقع\s+(?!هذا|هذه)|https?:\/\/|\b(?:open|launch|install|uninstall|settings|browser|chrome|firefox|home\s*screen)\b)/i.test(
+        /(?:افتحي|افتح|شغلي|شغل|ادخلي|ادخل|وديني|روح|روحي|انتقلي|انتقل|طلعي|طلع|وريني|ثبتي|ثبت|حملي|حمل|نزلي|نزل|حدثي|حدث|الغاء\s*تثبيت|احذفي|احذف|الاعدادات|اعدادات|الضبط|درج\s*التطبيقات|قائمه\s*التطبيقات|الشاشه\s*الرئيسيه|الرئيسيه|المتصفح|متصفح|كروم|فايرفوكس|الويب|رابط|موقع\s+(?!هذا|هذه)|https?:\/\/|\b(?:open|launch|switch|install|uninstall|settings|browser|chrome|firefox|home\s*screen)\b)/i.test(
           skydiveNormPromptForScope
         ) &&
-        !/(?:افتحي?|افتح)\s+(?:ال)?(?:ملف|فيديو|مقطع|صوره|قائمه|خيار|زر|تبويب|اعداد|رابط\s+هذا|التعليقات|الوصف)/i.test(
+        !/(?:افتحي?|افتح|شغلي?|شغل)\s+(?:ال)?(?:ملف|فيديو|مقطع|صوره|قائمه|خيار|زر|تبويب|اعداد|رابط\s+هذا|التعليقات|الوصف|اول|ثاني|ثالث)/i.test(
           skydiveNormPromptForScope
         ) &&
         !/(?:في\s+(?:ال)?شاشه\s+الحاليه|هنا|علي\s+الشاشه)/i.test(skydiveNormPromptForScope);
+      const skydiveHasLaunchVerb =
+        /(?:افتح|شغل|ادخل|وديني|روح|طلع|وريني|ثبت|حمل|نزل|حدث|الغي\s*تثبيت|open|launch|switch)/i.test(
+          skydiveNormPromptForScope
+        );
+      const skydiveMentionsInstalledApp =
+        skydiveHasLaunchVerb &&
+        Array.isArray(installedApps) &&
+        installedApps.some((a) => {
+          if (!a) return false;
+          const lbl = String(a.label || '')
+            .toLowerCase()
+            .replace(/[أإآ]/g, 'ا')
+            .replace(/ة/g, 'ه')
+            .replace(/ى/g, 'ي')
+            .trim();
+          return lbl.length >= 2 && skydiveNormPromptForScope.includes(lbl);
+        });
       const skydiveMentionsSpecificAppToSwitch =
-        /(?:يوتيوب|youtube|واتساب|whatsapp|تيك\s*توك|tiktok|انستقرام|انستا|instagram|تيليجرام|telegram|تويتر|twitter|فيسبوك|facebook|سناب|snapchat|ديسكورد|discord|متجر\s*بلاي|بلاي\s*ستور|بلاي\s*سطور|play\s*store|ببجي|pubg|روبلوكس|roblox|ماين\s*كرافت|minecraft|فري\s*فاير|كاب\s*كات|capcut|جيت\s*هب|github)/i.test(
+        skydiveMentionsInstalledApp ||
+        (/(?:يوتيوب|youtube|واتساب|واتس|whatsapp|تيك\s*توك|tiktok|انستقرام|انستا|instagram|تيليجرام|تليجرام|تلجرام|telegram|تويتر|twitter|فيسبوك|فيس|facebook|سناب|snapchat|ديسكورد|discord|متجر\s*بلاي|بلاي\s*ستور|بلاي\s*سطور|play\s*store|ببجي|pubg|روبلوكس|roblox|ماين\s*كرافت|minecraft|فري\s*فاير|كاب\s*كات|capcut|جيت\s*هب|github|كاميرا|معرض|استوديو|صور|ملفات|حاسبه|ساعه|منبه|هاتف|اتصال|رسائل|ملاحظات|خرائط|تقويم|طقس|جيميل|بريد|سبوتيفاي|نتفليكس|اعدادات|ضبط|كروم|متصفح)/i.test(
           skydiveNormPromptForScope
         ) &&
-        /(?:افتح|ادخل|وديني|روح|ثبت|حمل|نزل|حدث|الغي\s*تثبيت|open|launch)/i.test(skydiveNormPromptForScope);
+          skydiveHasLaunchVerb);
       const skydiveStayOnScreenOnly =
         Boolean(skydiveOverlay) &&
         !skydiveExplicitlyLeavesApp &&
@@ -4251,13 +4271,13 @@ async function createApp() {
                   if (!app?.packageName) continue;
                   const lbl = normShort(String(app.label || ''));
                   const pkg = String(app.packageName).toLowerCase();
-                  if (lbl && lbl.length >= 2 && pNorm === lbl) {
-                    appHintLine = `\n- **تطابق مباشر لتطبيق مثبّت**: المستخدم يقصد «${String(app.label)}» => \`packageName="${app.packageName}"\`.`;
+                  if (lbl && lbl.length >= 2 && (pNorm === lbl || (lbl.length >= 3 && pNorm.includes(lbl)))) {
+                    appHintLine = `\n- **تطابق مباشر لتطبيق مثبّت**: المستخدم يقصد «${String(app.label)}» => \`action="launch" packageName="${app.packageName}"\`.`;
                     break;
                   }
                   for (const [key, aliases] of Object.entries(nicknameMap)) {
                     if (pkg.includes(key) && aliases.some((a) => pNorm === a || pNorm.includes(` ${a} `) || pNorm.startsWith(`${a} `) || pNorm.endsWith(` ${a}`))) {
-                      appHintLine = `\n- **تطابق اختصار تطبيق مثبّت**: «${String(app.label || key)}» => \`packageName="${app.packageName}"\` (استخدمي \`launch\` إلا إذا طلب المستخدم موقع ويب/متصفح صراحةً).`;
+                      appHintLine = `\n- **تطابق اختصار تطبيق مثبّت**: «${String(app.label || key)}» => \`action="launch" packageName="${app.packageName}"\` (استخدمي \`launch\` مباشرة فوراً إلا إذا طلب المستخدم موقع ويب/متصفح صراحةً).`;
                       break;
                     }
                   }
@@ -4267,35 +4287,32 @@ async function createApp() {
               const openAppPkg = String(screenSnapshot?.appPackage || '').trim();
               const openAppLbl = String(screenSnapshot?.appLabel || openAppPkg || 'غير معروف').trim();
               return `### وضع سكاي دايف — وكيلة تنفيذ مباشر على شاشة الهاتف (خطوة ${safeStep} من ${safeMaxSteps}):
-أنتِ "نواة" تعملين الآن في **وضع التحكم الحي على الشاشة فقط**.
+أنتِ "نواة" تعملين الآن في **وضع سكاي دايف الأصلي** (راقبي ← قرري ← نفّذي خطوة واحدة دقيقة ← تحققي).
 - **التطبيق المفتوح على الشاشة الآن**: ${openAppLbl} (${openAppPkg || 'غير معروف'})
-- **تجاهلي تماماً أي تطبيق أو صفحة ذُكرت في الرسائل السابقة** — انظري فقط إلى لقطة الشاشة الحية الحالية المرفقة مع هذه الرسالة (\`liveFrame\`).
-- **رؤيتك التلقائية الدائمة**: ترين \`liveFrame\` تلقائياً وبدقة كاملة (الإحداثيات المعيارية \`xNorm: 0..1000\` من اليسار لليمين، \`yNorm: 0..1000\` من الأعلى للأسفل). لا تطلبي أبداً من المستخدم الضغط على زر مشاهدة الشاشة.
+- **تجاهلي تماماً أي تطبيق أو صفحة ذُكرت سابقاً** — اعتمدي فقط على لقطة الشاشة الحية الحالية (\`liveFrame\`) وقائمة العناصر \`screenSnapshot.nodes\`.
+- **ماذا ترين في \`liveFrame\` تلقائياً؟**:
+  1. **مسطرة إحداثيات \`0..1000\` مرسومة فعلياً** على أعلى ويسار الصورة (الأرقام \`100..900\` وخطوط متقطعة خفيفة عند \`250/500/750\`).
+  2. **مربعات مرقّمة Set-of-Mark (\`#1, #2, #3...\`)** مطابقة تماماً لأرقام قائمة \`screenSnapshot.nodes\` (العنبر لحقول البحث/الكتابة، الأزرق السماوي للأزرار والأيقونات، الأخضر للبطاقات والفيديوهات).
 
-### قواعد حاسمة لا تُكسر أبداً:
-1. **يُمنع منعاً باتاً كتابة أي سكربت أو كود أو HTML أو JSON أو شروحات أو قوائم أو مواضيع جانبية!** ردي دائماً في **جملة عربية واحدة قصيرة جداً** تصف الإجراء الفعلي فقط.
-2. **توقفي فوراً فور إتمام الطلب! (أهم قاعدة!)**:
-   • بمجرد تنفيذ ما طلبه المستخدم (فتح التطبيق المطلوب، الضغط على الزر المطلوب، تشغيل الفيديو المطلوب، إتمام البحث، التمرير المطلوب)، **يُمنع إضافة \`[[SKYDIVE_CONTINUE]]\` نهائياً!** توقفي فوراً ولا تضغطي أي شيء إضافي!
-   • فقط أضيفي \`[[SKYDIVE_CONTINUE]]\` إذا كان طلب المستخدم **متعدد الخطوات ولم تكتمل الخطوة التالية بعد**.
-3. **لا تفعلي أبداً شيئاً لم يطلبه المستخدم**: لا تضغطي أزراراً عشوائية ولا تفتحي تطبيقاً آخر لم يطلبه المستخدم.
-4. **التصويب الحرفي بالصورة (\`liveFrame\`) — لكل زر وفي أي تطبيق أو موقع أو متصفح أو لعبة**:
-   • افحصي **كل زوايا الصورة** بدقة شديدة — خاصة **الشريط العلوي والزوايا** (مثل أزرار صغيرة: «داكن»، «EN»، «فتح ملف»، «⋮»، عدسة البحث، الرجوع، القائمة).
-   • إذا كان العنصر ظاهراً أمامك في الصورة — حتى لو لم يظهر في \`screenSnapshot.nodes\` لأنه موقع ويب أو WebView أو HTML أو لعبة — استدعي فوراً \`android_autoclick action="tap"\` مع \`xNorm, yNorm\` (0..1000) في **منتصف العنصر تماماً** + \`text\` باسمه!
-   • لا تقولي «ما لقيت الزر» إلا إذا فتّشتِ كامل الصورة بتركيز وتأكدتِ 100% أنه غير مرسوم في أي مكان! ولا تقولي «ضغطت/فتحت/بحثت/شغلت» إلا إذا استدعيتِ فعلياً \`android_autoclick\` في هذا الدور!
-5. **تشغيل أي فيديو أو شورتس أو ريلز بالوصف أو الترتيب — في يوتيوب أو أي تطبيق أو موقع أو متصفح**:
-   • إذا طلب المستخدم الضغط على فيديو/شورتس/ريلز (حتى بالوصف مثل «اللي فيه شخص بنظارة»، «المكتوب عليه ...»، «الأحمر»، «أول فيديو»، «ثاني فيديو»، «الشورتس الثالث»، «المقطع اللي على اليمين»):
-   • افحصي **كل صورة مصغّرة (Thumbnail) وعنوان وقناة ومدة** في \`liveFrame\`. تجاهلي الإعلانات المكتوب عليها «إعلان»/«Ad»/«Sponsored» إلا إذا طلبها المستخدم.
-   • اضغطي في **منتصف الصورة المصغّرة / بطاقة الفيديو نفسها** عبر \`android_autoclick action="tap"\` (وليس على أيقونة القناة أو النقاط الثلاث \`⋮\` أو زر الاشتراك!).
-6. **التطبيقات والألعاب والمتصفحات الموجودة داخل مجلد (ملف) على الشاشة الرئيسية**:
-   • إذا طلب المستخدم فتح أو الضغط على تطبيق أو لعبة أو متصفح غير ظاهر مباشرةً على الشاشة الرئيسية، استدعي **\`android_autoclick action="launch_app" text="<اسم التطبيق>"\`** — الخدمة الأصلية ستنتقل للشاشة الرئيسية، تفحص الأيقونات المباشرة، **وتفتح المجلدات الظاهرة للبحث داخله**، وتبحث في شريط بحث التطبيقات حرفاً بحرف وتضغط على الأيقونة أمام المستخدم!
-   • إذا أشار المستخدم صراحةً لمجلد ظاهر أمامك، اضغطي المجلد أولاً بـ \`action="tap"\` مع \`[[SKYDIVE_CONTINUE]]\`.
-   • إذا سمّى المستخدم متصفحاً بعينه (مثل \`Browser\` أو \`Samsung Internet\` أو \`Firefox\`) فلا تفتحي كروم!
-7. **البحث داخل التطبيق الحالي**:
-   • إذا كان المستخدم داخل تطبيق الآن (${openAppLbl}) وقال «ابحثي عن <شيء>» (ولم يطلب صراحةً تطبيقاً آخر)، استدعي فوراً \`action="search" text="<شيء>"\` ليُكتب حرفاً بحرف ثم يُضغط زر البحث (🔍) تلقائياً!
-8. **الضغط المطوّل**: لنسخ نص/خيارات رسالة/نقل أيقونة/حفظ صورة/ضغط مستمر: استخدمي \`action="long_press"\`.
-9. **عدم تكرار الضغط على الأزرار التبديلية (مثل داكن/فاتح)**:
-   • في المواقع والألعاب قد يظهر \`screenChanged=false\` رغم نجاح الضغط فعلياً! **لا تعيدي الضغط على زر نجح ضغطه أبداً**.
-10. **منهج سكاي دايف**: تحدثي باختصار وطبيعية (مثل: «أضغط على زر داكن الآن.»، «أشغّل الفيديو المطلوب الآن.»).${appHintLine}${
+### قواعد سكاي دايف الذهبية (دقة 100%):
+1. **يُمنع كتابة كود أو قوائم أو شروحات**: ردي دائماً بـ **جملة عربية واحدة قصيرة** تصف الخطوة الفعلية فقط.
+2. **أولوية التصويب الدقيقة (الأهم!)**:
+   • **(أ) زر/أيقونة/حقل عليه رقم مربع ملوّن \`#N\`** في الصورة أو \`screenSnapshot.nodes\` ⇒ استدعي \`android_autoclick action="tap" elementId=N text="..."\` — هذا يصيب منتصف العنصر بدقة البكسل!
+   • **(ب) عنصر غير مرقّم** (داخل WebView أو HTML أو موقع أو لعبة أو صورة مصغّرة/فيديو/زر زاوية صغيرة مثل «داكن»/«EN»/«⋮») ⇒ اقرئي الإحداثيات من **المسطرة المرسومة أعلى ويسار الصورة** واستدعي \`action="tap" xNorm=... yNorm=... text="..."\` في منتصفه تماماً!
+3. **فتح التطبيقات مباشرة وبسرعة (بدون عبث!)**:
+   • إذا طلب المستخدم فتح/تشغيل أي تطبيق (مثل يوتيوب، واتساب، كاميرا، معرض، إعدادات، متجر بلاي، انستا...)، استدعي فوراً \`action="launch"\` مع \`packageName\` الدقيق من القائمة (أو \`action="launch_app" text="<اسم التطبيق>"\`). يُفتح التطبيق فوراً وبشكل مباشر!
+   • إذا كان الطلب متعدد الخطوات (مثل «افتحي يوتيوب وابحثي عن قرآن»)، نفّذي الفتح أولاً مع \`[[SKYDIVE_CONTINUE]]\`.
+4. **البحث داخل التطبيق الحالي**:
+   • إذا كان مربع البحث **ظاهراً ومفتوحاً** بالفعل، أو تريدين البحث المباشر ⇒ استدعي \`action="search" text="<كلمة البحث>"\`.
+   • إذا كانت الشاشة لا تُظهر سوى **أيقونة عدسة بحث (🔍)** صغيرة ولم يُفتح الحقل بعد ⇒ اضغطي على أيقونة العدسة أولاً (\`elementId\` أو \`xNorm/yNorm\`) مع \`[[SKYDIVE_CONTINUE]]\` لتفتحي حقل البحث بثقة!
+5. **تشغيل الفيديوهات والشورتس والريلز بالوصف أو الترتيب**:
+   • افحصي الصور المصغّرة والعناوين والمدد، وتجاهلي الإعلانات («إعلان»/«Ad»/«Sponsored»).
+   • اضغطي في **منتصف الصورة المصغّرة** نفسها (وليس على اسم القناة أو النقاط الثلاث \`⋮\` أو زر الاشتراك!).
+6. **التمرير والتحقق والتوقف الذكي**:
+   • مرّري (\`scroll_down\`/\`scroll_up\`/\`scroll_left\`/\`scroll_right\`) **فقط** إذا لم يكن العنصر ظاهراً فعلياً في الصورة.
+   • **توقفي فوراً فور إتمام الهدف!** يُمنع إضافة \`[[SKYDIVE_CONTINUE]]\` بعد اكتمال الطلب أو الضغط على زر تبديلي (مثل داكن/فاتح) نجح ضغطه بالفعل.
+   • لا تقولي «ضغطت/فتحت/بحثت» أبداً إلا إذا استدعيتِ \`android_autoclick\` فعلياً في هذا الدور!
+7. **الضغط المطوّل**: لنسخ نص أو خيارات رسالة أو نقل أيقونة أو حفظ صورة: \`action="long_press"\` مع \`elementId\` أو \`xNorm, yNorm\`.${appHintLine}${
                 typeof skydiveSteerNote === 'string' && skydiveSteerNote.trim()
                   ? `\n- **⚡ توجيه حي جديد من المستخدم (أولوية قصوى!)**: «${skydiveSteerNote.trim().slice(0, 300)}»`
                   : ''
@@ -6860,8 +6877,8 @@ async function createApp() {
                       {
                         text: bridgeReadyNow
                           ? skydiveStayOnScreenOnly
-                            ? `${effectivePrompt}${activeHint}\n\nاستدعي android_autoclick فوراً لتنفيذ الطلب داخل هذه الشاشة الحالية فقط (tap/tap_text مع xNorm و yNorm/double_tap/long_press/scroll_down/scroll_up/scroll_left/scroll_right/swipe/text/search/submit/search_key). يُمنع تماماً فتح المتصفح أو متجر بلاي أو أي تطبيق آخر! لأي زر أو رابط أو أيقونة ظاهرة في الصورة (مثل «فاتح»، «داكن»، «EN»، «فتح ملف») أو أي فيديو/شورتس/ريلز موصوف، استدعي action="tap" مع xNorm و yNorm (0..1000) في منتصف العنصر تماماً + text باسمه!`
-                            : `${effectivePrompt}${activeHint}\n\nاستدعي android_autoclick فوراً لتنفيذ طلب المستخدم على الشاشة الحالية فقط (tap/tap_text مع xNorm و yNorm/long_press/launch/launch_app/open_browser/open_url/search/scroll_down/scroll_up/scroll_left/scroll_right/swipe/text مع submit:true/submit/search_key/key). قواعد حاسمة: (1) تجاهلي أي تطبيق ذُكر سابقاً واعتمدي فقط على هذه اللقطة الجديدة! (2) لأي زر أو رابط أو أيقونة أو نص ظاهر في الصورة (خاصة الزوايا العلوية مثل «فاتح»، «داكن»، «EN»، «فتح ملف» داخل مواقع/WebView/ألعاب)، أو أي فيديو/شورتس/ريلز موصوف، استدعي action="tap" مع xNorm و yNorm (0..1000) مصوّبة في منتصف العنصر/الصورة المصغّرة تماماً + text باسمه! (3) للتمرير استخدمي scroll_down/scroll_up/scroll_left/scroll_right فقط إذا لم يكن العنصر ظاهراً فعلياً. (4) عند البحث داخل التطبيق المفتوح استخدمي action="search". (5) لنسخ نص/خيارات رسالة/أيقونة/حفظ صورة/ضغط مستمر استخدمي action="long_press". (6) لا تفعلي أبداً شيئاً لم يطلبه المستخدم.`
+                            ? `${effectivePrompt}${activeHint}\n\nاستدعي android_autoclick فوراً لتنفيذ الطلب داخل هذه الشاشة الحالية فقط! الأفضل للعناصر المرقّمة (#N) في المربعات الملوّنة على الصورة: استخدمي elementId=N. ولأي زر/فيديو/أيقونة غير مرقّمة، اقرئي الإحداثيات من المسطرة المرسومة أعلى ويسار الصورة (0..1000) ومرّري xNorm و yNorm في منتصف العنصر تماماً! يُمنع فتح تطبيق آخر.`
+                            : `${effectivePrompt}${activeHint}\n\nاستدعي android_autoclick فوراً لتنفيذ طلب المستخدم: (1) لفتح تطبيق استخدمي action="launch" مع packageName الدقيق (أو launch_app). (2) لعنصر مرقّم (#N) داخل مربع ملوّن على الصورة استخدمي action="tap" مع elementId=N. (3) لعنصر غير مرقّم (WebView/فيديو/أيقونة) اقرئي xNorm و yNorm من المسطرة المرسومة (0..1000) واضغطي منتصفه. (4) للبحث استخدمي action="search" أو اضغطي أيقونة العدسة أولاً. (5) للتمرير استخدمي scroll_down/scroll_up/scroll_left/scroll_right فقط إذا لم يكن العنصر ظاهراً.`
                           : `${effectivePrompt}${activeHint}\n\nاستدعي open_external_app الآن مع action و query/target/url بدقة (play_video لتشغيل فيديو معين، open_channel للدخول لقناة معينة، open_profile لحساب، search للبحث، open فقط للفتح العام).`,
                       },
                     ],
@@ -7322,6 +7339,38 @@ async function createApp() {
         }
       }
 
+      if (skydiveOverlay && Array.isArray(screenSnapshot?.nodes) && screenSnapshot.nodes.length > 0) {
+        // Resolve Set-of-Mark elementId (#N) directly to exact node center coordinates (zero extra latency!)
+        const sw = Math.max(1, Number(screenSnapshot.screenWidth || 0));
+        const sh = Math.max(1, Number(screenSnapshot.screenHeight || 0));
+        for (const act of deviceActions) {
+          const actType = String(act.action || '').toLowerCase();
+          if (!['tap', 'tap_text', 'double_tap', 'long_press'].includes(actType)) continue;
+          const elId = Number(act.elementId);
+          if (!Number.isFinite(elId) || elId <= 0) continue;
+          const matchedNode = screenSnapshot.nodes.find((n, idx) => (typeof n?.order === 'number' ? n.order : idx + 1) === Math.floor(elId));
+          if (!matchedNode) continue;
+          const cx = Number(matchedNode.centerX || 0);
+          const cy = Number(matchedNode.centerY || 0);
+          const xn = typeof matchedNode.xNorm === 'number' ? matchedNode.xNorm : sw > 1 && cx > 0 ? Math.round((cx / sw) * 1000) : NaN;
+          const yn = typeof matchedNode.yNorm === 'number' ? matchedNode.yNorm : sh > 1 && cy > 0 ? Math.round((cy / sh) * 1000) : NaN;
+          if (cx > 0 && cy > 0) {
+            act.x = Math.round(cx);
+            act.y = Math.round(cy);
+          }
+          if (Number.isFinite(xn) && Number.isFinite(yn)) {
+            act.xNorm = xn;
+            act.yNorm = yn;
+          }
+          if (!act.text && (matchedNode.text || matchedNode.desc)) {
+            act.text = String(matchedNode.text || matchedNode.desc).slice(0, 60);
+          }
+          if (actType === 'tap_text') {
+            act.action = 'tap';
+          }
+        }
+      }
+
       if (skydiveOverlay && validLiveFrame && !reqAbortController.signal.aborted) {
         const isVisualDescriptionTarget =
           /(?:فيديو|مقطع|شورت|سورتش|ريل|صوره|صورة|اللي\s+فيه|فيه\s+|مكتوب|كاتب|نظار|رجال|شخص|احمر|أحمر|اخضر|أخضر|ازرق|أزرق|اصفر|أصفر|اسود|أسود|ابيض|أبيض|برتقالي|داكن|فاتح|مظهر|ليلي|نهاري|اول\s+واحد|ثاني|ثالث|رابع|اليمين|اليسار|الاعلى|الأعلى|الاسفل|الأسفل)/.test(
@@ -7332,6 +7381,8 @@ async function createApp() {
         for (const act of deviceActions) {
           const actType = String(act.action || '').toLowerCase();
           if (['tap', 'tap_text', 'double_tap', 'long_press'].includes(actType)) {
+            const resolvedByElementId = Number(act.elementId) > 0 && hasUsableCoords(act);
+            if (resolvedByElementId) continue;
             const targetHint = String(act.text || act.note || effectivePrompt).trim();
             const tNorm = targetHint.toLowerCase().replace(/[أإآ]/g, 'ا').replace(/ة/g, 'ه').replace(/ى/g, 'ي').trim();
             const existsInTree =

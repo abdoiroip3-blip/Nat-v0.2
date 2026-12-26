@@ -1666,7 +1666,14 @@ class NawaAccessibilityService : AccessibilityService() {
         return out
     }
 
-    private fun captureScreenshotOnce(maxW: Int, quality: Int, drawRuler: Boolean): Pair<String?, Int> {
+    private fun captureScreenshotOnce(
+        maxW: Int,
+        quality: Int,
+        drawRuler: Boolean,
+        nodesJson: JSONArray? = null,
+        screenW: Int = 0,
+        screenH: Int = 0
+    ): Pair<String?, Int> {
         val latch = CountDownLatch(1)
         val b64Ref = AtomicReference<String?>(null)
         val errRef = java.util.concurrent.atomic.AtomicInteger(0)
@@ -1696,7 +1703,9 @@ class NawaAccessibilityService : AccessibilityService() {
                                     val nh = (soft.height * (maxW.toFloat() / soft.width)).toInt().coerceAtLeast(1)
                                     Bitmap.createScaledBitmap(soft, maxW, nh, true)
                                 } else soft
-                                val calibrated = if (drawRuler) drawCoordinateRuler(resized) else resized
+                                val calibrated = if (drawRuler) {
+                                    NawaLiveScreenCapture.annotateBitmapForVision(resized, nodesJson, screenW, screenH)
+                                } else resized
                                 val out = ByteArrayOutputStream()
                                 calibrated.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(55, 90), out)
                                 b64Ref.set(Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP))
@@ -1729,7 +1738,14 @@ class NawaAccessibilityService : AccessibilityService() {
         return Pair(b64Ref.get(), errRef.get())
     }
 
-    fun captureScreenshotBase64(maxW: Int = 1080, quality: Int = 82, drawRuler: Boolean = true): String? {
+    fun captureScreenshotBase64(
+        maxW: Int = 1080,
+        quality: Int = 82,
+        drawRuler: Boolean = true,
+        nodesJson: JSONArray? = null,
+        screenW: Int = 0,
+        screenH: Int = 0
+    ): String? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
             lastScreenshotStatus = "requires_android_11"
             return null
@@ -1739,11 +1755,11 @@ class NawaAccessibilityService : AccessibilityService() {
         if (elapsed in 0..1060L) {
             sleepQuietly(1090L - elapsed)
         }
-        var (b64, err) = captureScreenshotOnce(maxW, quality, drawRuler)
+        var (b64, err) = captureScreenshotOnce(maxW, quality, drawRuler, nodesJson, screenW, screenH)
         if (b64 == null && err == 3) {
             // ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT: wait and retry once
             sleepQuietly(1120L)
-            val retry = captureScreenshotOnce(maxW, quality, drawRuler)
+            val retry = captureScreenshotOnce(maxW, quality, drawRuler, nodesJson, screenW, screenH)
             b64 = retry.first
             err = retry.second
         }

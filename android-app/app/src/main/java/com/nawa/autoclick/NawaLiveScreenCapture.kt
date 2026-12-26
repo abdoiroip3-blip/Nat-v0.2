@@ -2,7 +2,12 @@ package com.nawa.autoclick
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.DashPathEffect
+import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
@@ -13,6 +18,7 @@ import android.os.HandlerThread
 import android.util.Base64
 import android.util.DisplayMetrics
 import android.view.WindowManager
+import org.json.JSONArray
 import java.io.ByteArrayOutputStream
 import kotlin.math.abs
 
@@ -158,14 +164,138 @@ object NawaLiveScreenCapture {
     }
 
     /**
+     * Skydive Vision Annotator: draws a clean semi-transparent 0..1000 coordinate ruler on the edges
+     * plus crisp Set-of-Mark (#N) numbered bounding boxes over key interactive accessibility nodes.
+     * Only ever modifies the copy sent to the AI model; the user's real screen stays 100% untouched.
+     */
+    fun annotateBitmapForVision(
+        src: Bitmap,
+        nodes: JSONArray? = null,
+        screenWidth: Int = 0,
+        screenHeight: Int = 0
+    ): Bitmap {
+        val out = try { src.copy(Bitmap.Config.ARGB_8888, true) } catch (_: Throwable) { null } ?: return src
+        val w = out.width.toFloat()
+        val h = out.height.toFloat()
+        val canvas = Canvas(out)
+
+        // 1. Subtle 0..1000 coordinate ruler (edge ticks every 100 + very faint dashed hairlines at 250/500/750)
+        val dashedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(46, 45, 212, 191)
+            strokeWidth = 1.2f
+            pathEffect = DashPathEffect(floatArrayOf(10f, 10f), 0f)
+        }
+        val tickBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(175, 15, 23, 42)
+        }
+        val tickTxtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(245, 94, 234, 212)
+            textSize = (w * 0.020f).coerceIn(12f, 20f)
+            isFakeBoldText = true
+            textAlign = Paint.Align.CENTER
+        }
+        for (gv in intArrayOf(250, 500, 750)) {
+            val gx = w * (gv / 1000f)
+            val gy = h * (gv / 1000f)
+            canvas.drawLine(gx, 0f, gx, h, dashedPaint)
+            canvas.drawLine(0f, gy, w, gy, dashedPaint)
+        }
+        val tw = (w * 0.042f).coerceIn(32f, 46f)
+        val th = (w * 0.022f).coerceIn(16f, 22f)
+        for (tv in intArrayOf(100, 200, 300, 400, 500, 600, 700, 800, 900)) {
+            val fx = w * (tv / 1000f)
+            val fy = h * (tv / 1000f)
+            canvas.drawRect(fx - tw / 2f, 0f, fx + tw / 2f, th, tickBgPaint)
+            canvas.drawText(tv.toString(), fx, th - 4f, tickTxtPaint)
+            canvas.drawRect(0f, fy - th / 2f, tw, fy + th / 2f, tickBgPaint)
+            canvas.drawText(tv.toString(), tw / 2f, fy + th * 0.25f, tickTxtPaint)
+        }
+
+        // 2. Set-of-Mark (#N) numbered boxes for interactive nodes (matches screenSnapshot.nodes order!)
+        if (nodes != null && nodes.length() > 0 && screenWidth > 0 && screenHeight > 0) {
+            val sx = w / screenWidth.toFloat()
+            val sy = h / screenHeight.toFloat()
+            val boxRegex = Regex("\\[(\\d+),(\\d+)\\]\\[(\\d+),(\\d+)\\]")
+            val placedBadges = mutableListOf<RectF>()
+            val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = (w * 0.0028f).coerceIn(1.8f, 3.2f)
+            }
+            val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+            }
+            val badgeTxtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                textSize = (w * 0.021f).coerceIn(13f, 22f)
+                isFakeBoldText = true
+                textAlign = Paint.Align.CENTER
+            }
+            var drawnCount = 0
+            for (i in 0 until nodes.length()) {
+                if (drawnCount >= 36) break
+                val n = nodes.optJSONObject(i) ?: continue
+                val clickable = n.optBoolean("clickable", false)
+                val editable = n.optBoolean("editable", false)
+                val longClickable = n.optBoolean("longClickable", false)
+                val role = n.optString("role", "")
+                if (!clickable && !editable && !longClickable && role != "search_box" && role != "card_or_video") {
+                    continue
+                }
+                val order = n.optInt("order", i + 1)
+                val boundsStr = n.optString("bounds", "")
+                val m = boxRegex.find(boundsStr) ?: continue
+                val left = (m.groupValues[1].toFloat() * sx).coerceIn(0f, w)
+                val top = (m.groupValues[2].toFloat() * sy).coerceIn(0f, h)
+                val right = (m.groupValues[3].toFloat() * sx).coerceIn(0f, w)
+                val bottom = (m.groupValues[4].toFloat() * sy).coerceIn(0f, h)
+                val bw = right - left
+                val bh = bottom - top
+                if (bw < 18f || bh < 18f || (bw > w * 0.96f && bh > h * 0.85f)) continue
+
+                val label = order.toString()
+                val padX = (w * 0.008f).coerceIn(6f, 10f)
+                val badgeW = (badgeTxtPaint.measureText(label) + padX * 2f).coerceAtLeast(22f)
+                val badgeH = (badgeTxtPaint.textSize + 7f).coerceAtLeast(18f)
+                val bx = left.coerceIn(0f, (w - badgeW).coerceAtLeast(0f))
+                val by = top.coerceIn(0f, (h - badgeH).coerceAtLeast(0f))
+                val badgeRect = RectF(bx, by, bx + badgeW, by + badgeH)
+                if (placedBadges.any { RectF.intersects(it, badgeRect) }) continue
+                placedBadges.add(badgeRect)
+
+                val strokeCol = when {
+                    editable || role == "search_box" -> Color.argb(230, 245, 158, 11)
+                    role == "card_or_video" -> Color.argb(210, 16, 185, 129)
+                    else -> Color.argb(215, 6, 182, 212)
+                }
+                val bgCol = when {
+                    editable || role == "search_box" -> Color.argb(235, 180, 83, 9)
+                    role == "card_or_video" -> Color.argb(230, 4, 120, 87)
+                    else -> Color.argb(230, 14, 116, 144)
+                }
+                boxPaint.color = strokeCol
+                badgeBgPaint.color = bgCol
+                canvas.drawRoundRect(RectF(left, top, right, bottom), 6f, 6f, boxPaint)
+                canvas.drawRoundRect(badgeRect, 5f, 5f, badgeBgPaint)
+                canvas.drawText(label, badgeRect.centerX(), badgeRect.bottom - 5f, badgeTxtPaint)
+                drawnCount++
+            }
+        }
+        return out
+    }
+
+    /**
      * Waits for a fresh live frame newer than `afterSeq` (or returns latest live frame if fresh enough)
-     * and encodes it as a crisp JPEG Base64 string.
+     * and encodes it as a crisp JPEG Base64 string (optionally annotated with 0..1000 ruler + #N SoM tags).
      */
     fun captureFreshFrameBase64(
         afterSeq: Long = -1L,
         maxW: Int = 1080,
         quality: Int = 85,
-        timeoutMs: Long = 650L
+        timeoutMs: Long = 650L,
+        nodesJson: JSONArray? = null,
+        screenW: Int = 0,
+        screenH: Int = 0,
+        drawOverlay: Boolean = true
     ): String? {
         if (!isActive()) return null
         val deadline = System.currentTimeMillis() + timeoutMs.coerceIn(120L, 2000L)
@@ -199,7 +329,7 @@ object NawaLiveScreenCapture {
         return try {
             val now = System.currentTimeMillis()
             val cached = lastEncodedB64
-            if (pickedSeq == lastEncodedSeq && cached != null && (now - lastEncodeMs) < 160L) {
+            if (!drawOverlay && pickedSeq == lastEncodedSeq && cached != null && (now - lastEncodeMs) < 160L) {
                 raw.recycle()
                 return cached
             }
@@ -211,13 +341,22 @@ object NawaLiveScreenCapture {
             } else {
                 raw
             }
+            val finalBmp = if (drawOverlay) {
+                val annotated = annotateBitmapForVision(scaled, nodesJson, screenW, screenH)
+                if (annotated !== scaled) scaled.recycle()
+                annotated
+            } else {
+                scaled
+            }
             val out = ByteArrayOutputStream()
-            scaled.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(60, 95), out)
-            scaled.recycle()
+            finalBmp.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(60, 95), out)
+            finalBmp.recycle()
             val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
-            lastEncodedB64 = b64
-            lastEncodedSeq = pickedSeq
-            lastEncodeMs = now
+            if (!drawOverlay) {
+                lastEncodedB64 = b64
+                lastEncodedSeq = pickedSeq
+                lastEncodeMs = now
+            }
             b64
         } catch (_: Throwable) {
             try { if (!raw.isRecycled) raw.recycle() } catch (_: Throwable) {}
