@@ -1,7 +1,7 @@
 # تطبيق نواة الأصلي لأندرويد (Accessibility Auto-Click APK)
 
 هذا مشروع أندرويد جاهز وكامل (Kotlin + WebView + `AccessibilityService`) مرتبط مباشرة بخادم نواة على:
-`https://ais-pre-v4ewsjawkok76flygn7ae6-486542500684.europe-west2.run.app`
+`https://living-ai-chat-assistant-908614330037.europe-west2.run.app`
 
 **لا يحتاج Termux ولا ADB ولا Shizuku نهائياً.**
 

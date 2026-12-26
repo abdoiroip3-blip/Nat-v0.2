@@ -118,7 +118,7 @@ function resolvePreferredServerUrl(rawBaseUrl: string): string {
     lower.includes('localhost') ||
     lower.includes('127.0.0.1') ||
     lower.includes('ais-dev-') ||
-    lower.includes('ais-pre-nfft5q33d26gnenmwaqxym-117938212701')
+    lower.includes('ais-pre-')
   ) {
     return DEFAULT_PUBLISHED_NAWA_URL;
   }
@@ -347,7 +347,7 @@ object BridgeConfig {
         return lower.contains("localhost") ||
             lower.contains("127.0.0.1") ||
             lower.contains("ais-dev-") ||
-            lower.contains("ais-pre-nfft5q33d26gnenmwaqxym-117938212701")
+            lower.contains("ais-pre-")
     }
 
     fun getVisionAlwaysOn(context: Context): Boolean {
@@ -2334,9 +2334,19 @@ class MainActivity : AppCompatActivity() {
     private lateinit var serverUrlInput: EditText
     private lateinit var assetLoader: WebViewAssetLoader
     private val probeExecutor = Executors.newSingleThreadExecutor()
+    private val updateHandler = android.os.Handler(android.os.Looper.getMainLooper())
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
     private var skippedOnboarding = false
     private var isCheckingUpdate = false
+    private var serverRetryCount = 0
+    private val periodicUpdateCheck = object : Runnable {
+        override fun run() {
+            if (!isFinishing && !isDestroyed) {
+                checkForLiveServerUpdate()
+                updateHandler.postDelayed(this, 180_000L)
+            }
+        }
+    }
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -2396,6 +2406,13 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    if (url != null && !url.contains(ASSET_HOST)) {
+                        serverRetryCount = 0
+                    }
+                }
+
                 override fun onReceivedHttpError(
                     view: WebView?,
                     request: WebResourceRequest?,
@@ -2405,9 +2422,7 @@ class MainActivity : AppCompatActivity() {
                     if (request?.isForMainFrame == true && request.url.host != ASSET_HOST) {
                         val code = errorResponse?.statusCode ?: 0
                         if (code >= 400) {
-                            runOnUiThread {
-                                webView.loadUrl(BUNDLED_APP_URL)
-                            }
+                            handleTemporaryServerFailure()
                         }
                     }
                 }
@@ -2419,9 +2434,7 @@ class MainActivity : AppCompatActivity() {
                 ) {
                     super.onReceivedError(view, request, error)
                     if (request?.isForMainFrame == true && request.url.host != ASSET_HOST) {
-                        runOnUiThread {
-                            webView.loadUrl(BUNDLED_APP_URL)
-                        }
+                        handleTemporaryServerFailure()
                     }
                 }
 
@@ -2557,15 +2570,7 @@ class MainActivity : AppCompatActivity() {
 
             @android.webkit.JavascriptInterface
             fun showServerSettings() {
-                runOnUiThread {
-                    if (::serverUrlInput.isInitialized) {
-                        serverUrlInput.setText(BridgeConfig.getServerUrl(this@MainActivity))
-                    }
-                    if (::errorDetailView.isInitialized) {
-                        errorDetailView.text = "الصق رابط تطبيق نواة المنشور لربط النسخة المدمجة بالخادم المباشر."
-                    }
-                    errorOverlay.visibility = View.VISIBLE
-                }
+                reconnectToDefaultServer(forceReload = true)
             }
 
             @android.webkit.JavascriptInterface
@@ -2628,6 +2633,7 @@ class MainActivity : AppCompatActivity() {
         launchNawaWithAutoFallback()
         refreshOverlayVisibility()
         handleNawaDeepLink(intent?.data)
+        updateHandler.postDelayed(periodicUpdateCheck, 180_000L)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -2690,42 +2696,71 @@ class MainActivity : AppCompatActivity() {
                 true
             }
             host == "server-settings" -> {
-                runOnUiThread {
-                    if (::serverUrlInput.isInitialized) {
-                        serverUrlInput.setText(BridgeConfig.getServerUrl(this@MainActivity))
-                    }
-                    if (::errorDetailView.isInitialized) {
-                        errorDetailView.text = "الصق رابط تطبيق نواة المنشور لربط النسخة المدمجة بالخادم المباشر."
-                    }
-                    errorOverlay.visibility = View.VISIBLE
-                }
+                reconnectToDefaultServer(forceReload = true)
                 true
             }
             else -> false
         }
     }
 
-    private fun launchNawaWithAutoFallback() {
-        val serverUrl = BridgeConfig.getServerUrl(this)
-        probeExecutor.execute {
-            val info = fetchServerInfo(serverUrl)
-            val isLive = info != null
-            val remoteBuildId = info?.optString("serverBuildId", "").orEmpty()
-            val prevBuildId = BridgeConfig.getLastBuildId(this)
-            val hasNewBuild = remoteBuildId.isNotEmpty() && remoteBuildId != prevBuildId
-            if (remoteBuildId.isNotEmpty()) {
-                BridgeConfig.setLastBuildId(this, remoteBuildId)
-            }
-            runOnUiThread {
-                if (!isFinishing && !isDestroyed) {
-                    if (hasNewBuild) {
-                        // Clear only HTTP cache — keeps localStorage, IndexedDB, memory & conversations completely intact!
-                        try { webView.clearCache(true) } catch (_: Throwable) {}
-                    }
-                    webView.loadUrl(if (isLive) serverUrl else BUNDLED_APP_URL)
+    private fun reconnectToDefaultServer(forceReload: Boolean = false) {
+        val autoUrl = BridgeConfig.resetServerUrlToDefault(this)
+        serverRetryCount = 0
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed && ::webView.isInitialized) {
+                errorOverlay.visibility = View.GONE
+                if (forceReload) {
+                    try { webView.clearCache(true) } catch (_: Throwable) {}
+                    webView.loadUrl(autoUrl)
                 }
             }
         }
+        checkForLiveServerUpdate()
+    }
+
+    private fun handleTemporaryServerFailure() {
+        val serverUrl = BridgeConfig.getServerUrl(this)
+        runOnUiThread {
+            if (isFinishing || isDestroyed || !::webView.isInitialized) return@runOnUiThread
+            errorOverlay.visibility = View.GONE
+            if (serverRetryCount < 1) {
+                serverRetryCount += 1
+                updateHandler.postDelayed({
+                    if (!isFinishing && !isDestroyed && ::webView.isInitialized) {
+                        webView.loadUrl(serverUrl)
+                    }
+                }, 2200L)
+            } else {
+                webView.loadUrl(BUNDLED_APP_URL)
+            }
+        }
+    }
+
+    private fun forceRefreshWebViewForUpdate(serverUrl: String) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed || !::webView.isInitialized) return@runOnUiThread
+            errorOverlay.visibility = View.GONE
+            try { webView.clearCache(true) } catch (_: Throwable) {}
+            try {
+                // Refresh Service Worker & HTTP caches without touching localStorage / IndexedDB memory
+                val js = "(function(){try{if(window.caches&&caches.keys){caches.keys().then(function(ks){ks.forEach(function(k){if(k.indexOf('nawa-cdn-runtime')===-1){caches.delete(k).catch(function(){});}});}).catch(function(){});}if(navigator.serviceWorker&&navigator.serviceWorker.getRegistrations){navigator.serviceWorker.getRegistrations().then(function(rs){rs.forEach(function(r){r.update().catch(function(){});});}).catch(function(){});}}catch(e){}})();"
+                webView.evaluateJavascript(js, null)
+            } catch (_: Throwable) {}
+            webView.loadUrl(serverUrl)
+        }
+    }
+
+    private fun launchNawaWithAutoFallback() {
+        val serverUrl = BridgeConfig.getServerUrl(this)
+        serverRetryCount = 0
+        // Load the permanent live Nawa server directly — zero "connect to server" prompt!
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed && ::webView.isInitialized) {
+                errorOverlay.visibility = View.GONE
+                webView.loadUrl(serverUrl)
+            }
+        }
+        checkForLiveServerUpdate()
     }
 
     private fun checkForLiveServerUpdate() {
@@ -2734,23 +2769,79 @@ class MainActivity : AppCompatActivity() {
         isCheckingUpdate = true
         probeExecutor.execute {
             try {
-                val info = fetchServerInfo(serverUrl) ?: return@execute
-                val remoteBuildId = info.optString("serverBuildId", "").trim()
-                val prevBuildId = BridgeConfig.getLastBuildId(this).trim()
-                if (remoteBuildId.isNotEmpty() && prevBuildId.isNotEmpty() && remoteBuildId != prevBuildId) {
-                    BridgeConfig.setLastBuildId(this, remoteBuildId)
+                val info = fetchServerInfo(serverUrl)
+                val pageSig = fetchPageVersionSignature(serverUrl)
+                val isLive = info != null || pageSig != null
+                if (!isLive) return@execute
+
+                val buildId = info?.optString("serverBuildId", "")?.trim().orEmpty()
+                val remoteSig = listOf(buildId, pageSig.orEmpty())
+                    .filter { it.isNotEmpty() }
+                    .joinToString("|")
+                val prevSig = BridgeConfig.getLastBuildId(this).trim()
+                val onBundledFallback = try {
+                    val curUrlRef = java.util.concurrent.atomic.AtomicReference("")
+                    val latch = java.util.concurrent.CountDownLatch(1)
                     runOnUiThread {
-                        if (!isFinishing && !isDestroyed && ::webView.isInitialized) {
-                            try { webView.clearCache(true) } catch (_: Throwable) {}
-                            webView.loadUrl(serverUrl)
+                        if (::webView.isInitialized) {
+                            curUrlRef.set(webView.url.orEmpty())
+                        }
+                        latch.countDown()
+                    }
+                    latch.await(1, java.util.concurrent.TimeUnit.SECONDS)
+                    curUrlRef.get().contains(ASSET_HOST)
+                } catch (_: Throwable) {
+                    false
+                }
+
+                if (remoteSig.isNotEmpty() && prevSig.isNotEmpty() && remoteSig != prevSig) {
+                    BridgeConfig.setLastBuildId(this, remoteSig)
+                    serverRetryCount = 0
+                    forceRefreshWebViewForUpdate(serverUrl)
+                } else {
+                    if (remoteSig.isNotEmpty() && prevSig.isEmpty()) {
+                        BridgeConfig.setLastBuildId(this, remoteSig)
+                    }
+                    if (onBundledFallback) {
+                        serverRetryCount = 0
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed && ::webView.isInitialized) {
+                                errorOverlay.visibility = View.GONE
+                                webView.loadUrl(serverUrl)
+                            }
                         }
                     }
-                } else if (remoteBuildId.isNotEmpty() && prevBuildId.isEmpty()) {
-                    BridgeConfig.setLastBuildId(this, remoteBuildId)
                 }
             } finally {
                 isCheckingUpdate = false
             }
+        }
+    }
+
+    private fun fetchPageVersionSignature(baseUrl: String): String? {
+        return try {
+            val conn = (URL("\${baseUrl.trimEnd('/')}/").openConnection() as HttpURLConnection).apply {
+                requestMethod = "HEAD"
+                connectTimeout = 5000
+                readTimeout = 5000
+                useCaches = false
+                setRequestProperty("Cache-Control", "no-cache")
+                instanceFollowRedirects = false
+            }
+            try {
+                if (conn.responseCode in 200..399) {
+                    val etag = conn.getHeaderField("ETag")?.trim().orEmpty()
+                    val lastMod = conn.getHeaderField("Last-Modified")?.trim().orEmpty()
+                    val sig = "\$etag|\$lastMod".trim('|')
+                    if (sig.isNotEmpty()) sig else null
+                } else {
+                    null
+                }
+            } finally {
+                conn.disconnect()
+            }
+        } catch (_: Throwable) {
+            null
         }
     }
 
@@ -2780,6 +2871,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        updateHandler.removeCallbacks(periodicUpdateCheck)
         probeExecutor.shutdownNow()
         super.onDestroy()
     }

@@ -3,7 +3,7 @@ package com.nawa.autoclick
 import android.content.Context
 
 object BridgeConfig {
-    const val DEFAULT_NAWA_URL: String = "https://ais-pre-v4ewsjawkok76flygn7ae6-486542500684.europe-west2.run.app"
+    const val DEFAULT_NAWA_URL: String = "https://living-ai-chat-assistant-908614330037.europe-west2.run.app"
     private const val PREFS_NAME = "nawa_bridge_prefs"
     private const val KEY_SERVER_URL = "server_url"
     private const val KEY_LAST_BUILD_ID = "last_server_build_id"
@@ -17,7 +17,7 @@ object BridgeConfig {
         return lower.contains("localhost") ||
             lower.contains("127.0.0.1") ||
             lower.contains("ais-dev-") ||
-            lower.contains("ais-pre-nfft5q33d26gnenmwaqxym-117938212701")
+            lower.contains("ais-pre-")
     }
 
     fun getVisionAlwaysOn(context: Context): Boolean {
