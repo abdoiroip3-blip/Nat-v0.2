@@ -1,0 +1,6 @@
+{
+  "name": "نواة — المساعد الذكي المتعلم",
+  "description": "مساعد محادثة ذكي يتعلم من تفاعلاتك ومن الويب ويحفظ ذاكرته محلياً في المتصفح.",
+  "requestFramePermissions": ["microphone", "camera", "display-capture"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

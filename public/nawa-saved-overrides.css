@@ -1,0 +1,10 @@
+/* Nawa saved global UI overrides (revision 14) — synced across all devices */
+:root {
+  --nawa-app-font-size: 16px;
+  --nawa-spacing: 12px;
+  --nawa-model-radius: 16px;
+  --nawa-user-radius: 16px;
+  font-size: 16px;
+}
+
+[data-nawa-el="toolbar-conversations-btn"] { border-radius: 50% 50% 0 50% !important; transform: rotate(-45deg) scale(1.15) !important; background: linear-gradient(135deg, #ec4899, #f43f5e) !important; box-shadow: 0 6px 20px rgba(236, 72, 153, 0.4) !important; width: 44px !important; height: 44px !important; display: flex !important; align-items: center !important; justify-content: center !important; }

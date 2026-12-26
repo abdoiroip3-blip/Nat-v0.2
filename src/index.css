@@ -1,0 +1,245 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  html {
+    font-family: 'IBM Plex Sans Arabic', system-ui, -apple-system, sans-serif;
+  }
+
+  .font-mono-tabular {
+    font-family: 'IBM Plex Mono', monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Complete dark & custom theme variable overrides so Nawa's UI Control themes stay 100% cohesive and readable */
+html.dark {
+  color-scheme: dark;
+  --nawa-bg: #0b1120;
+  --nawa-surface: #111827;
+  --nawa-surface-alt: #182235;
+  --nawa-text: #f1f5f9;
+  --nawa-text-muted: #94a3b8;
+  --nawa-accent: #10b981;
+  --nawa-border: #243044;
+  --nawa-bubble-model: #131b2e;
+  --nawa-bubble-user: #0f3d3e;
+}
+
+html.dark body,
+html[data-nawa-custom-colors="1"] body,
+html.dark #root > div,
+html[data-nawa-custom-colors="1"] #root > div,
+html.dark main,
+html[data-nawa-custom-colors="1"] main {
+  background-color: var(--nawa-bg, #f8fafc) !important;
+  color: var(--nawa-text, #0f172a) !important;
+}
+
+html.dark header,
+html[data-nawa-custom-colors="1"] header,
+html.dark aside,
+html[data-nawa-custom-colors="1"] aside,
+html.dark aside > div,
+html[data-nawa-custom-colors="1"] aside > div {
+  background-color: var(--nawa-surface, #ffffff) !important;
+  border-color: var(--nawa-border, #e2e8f0) !important;
+  color: var(--nawa-text, #0f172a) !important;
+}
+
+/* Convert hardcoded light Tailwind utility surfaces when dark or custom theme is active */
+html.dark .bg-white,
+html.dark .bg-white\/95,
+html.dark .bg-white\/90,
+html.dark .bg-white\/80,
+html.dark .bg-slate-50,
+html.dark .bg-slate-50\/80,
+html.dark .bg-gray-50,
+html.dark .bg-zinc-50,
+html.dark .bg-\[\#fafaf9\],
+html.dark .bg-\[\#f8fafc\],
+html.dark .bg-\[\#F8FAFC\],
+html.dark .bg-\[\#FAF9F6\],
+html.dark .bg-\[\#FDFDFC\],
+html[data-nawa-custom-colors="1"] .bg-white,
+html[data-nawa-custom-colors="1"] .bg-white\/95,
+html[data-nawa-custom-colors="1"] .bg-white\/90,
+html[data-nawa-custom-colors="1"] .bg-slate-50,
+html[data-nawa-custom-colors="1"] .bg-gray-50,
+html[data-nawa-custom-colors="1"] .bg-\[\#fafaf9\],
+html[data-nawa-custom-colors="1"] .bg-\[\#f8fafc\],
+html[data-nawa-custom-colors="1"] .bg-\[\#F8FAFC\],
+html[data-nawa-custom-colors="1"] .bg-\[\#FAF9F6\],
+html[data-nawa-custom-colors="1"] .bg-\[\#FDFDFC\] {
+  background-color: var(--nawa-surface, #ffffff) !important;
+}
+
+html.dark .bg-slate-100,
+html.dark .bg-gray-100,
+html.dark .bg-zinc-100,
+html.dark .bg-neutral-100 {
+  background-color: var(--nawa-surface-alt, #182235) !important;
+}
+
+/* Borders */
+html.dark [class*="border-slate-"],
+html.dark [class*="border-gray-"],
+html.dark [class*="border-zinc-"],
+html.dark [class*="border-neutral-"],
+html.dark [class*="border-stone-"],
+html[data-nawa-custom-colors="1"] [class*="border-slate-2"],
+html[data-nawa-custom-colors="1"] [class*="border-slate-3"],
+html[data-nawa-custom-colors="1"] [class*="border-gray-2"],
+html[data-nawa-custom-colors="1"] [class*="border-stone-2"] {
+  border-color: var(--nawa-border, #e2e8f0) !important;
+}
+
+/* Text contrast overrides in dark mode */
+html.dark .text-slate-900,
+html.dark .text-slate-800,
+html.dark .text-slate-700,
+html.dark .text-gray-900,
+html.dark .text-gray-800,
+html.dark .text-gray-700,
+html.dark .text-zinc-900,
+html.dark .text-zinc-800,
+html.dark .text-stone-900,
+html.dark .text-stone-800,
+html.dark .text-\[\#111827\],
+html.dark .text-\[\#1e293b\],
+html.dark .text-\[\#0f172a\],
+html.dark .text-\[\#222222\],
+html.dark .text-\[\#1a1a1a\],
+html[data-nawa-custom-colors="1"] .text-slate-900,
+html[data-nawa-custom-colors="1"] .text-slate-800,
+html[data-nawa-custom-colors="1"] .text-stone-900,
+html[data-nawa-custom-colors="1"] .text-stone-800,
+html[data-nawa-custom-colors="1"] .text-\[\#111827\],
+html[data-nawa-custom-colors="1"] .text-\[\#1e293b\],
+html[data-nawa-custom-colors="1"] .text-\[\#0f172a\],
+html[data-nawa-custom-colors="1"] .text-\[\#222222\],
+html[data-nawa-custom-colors="1"] .text-\[\#1a1a1a\] {
+  color: var(--nawa-text, #0f172a) !important;
+}
+
+html.dark .text-slate-600,
+html.dark .text-slate-500,
+html.dark .text-gray-600,
+html.dark .text-gray-500,
+html.dark .text-stone-600,
+html.dark .text-stone-500 {
+  color: var(--nawa-text-muted, #94a3b8) !important;
+}
+
+/* Chat bubbles & prose */
+html.dark [data-testid="chat-message-model"],
+html[data-nawa-custom-colors="1"] [data-testid="chat-message-model"] {
+  background-color: var(--nawa-bubble-model, var(--nawa-surface, #ffffff)) !important;
+  border-color: var(--nawa-border, #e2e8f0) !important;
+  color: var(--nawa-text, #0f172a) !important;
+}
+
+html.dark [data-testid="chat-message-model"] p,
+html.dark [data-testid="chat-message-model"] li,
+html.dark [data-testid="chat-message-model"] span,
+html.dark [data-testid="chat-message-model"] strong,
+html.dark [data-testid="chat-message-model"] h1,
+html.dark [data-testid="chat-message-model"] h2,
+html.dark [data-testid="chat-message-model"] h3,
+html[data-nawa-custom-colors="1"] [data-testid="chat-message-model"] p,
+html[data-nawa-custom-colors="1"] [data-testid="chat-message-model"] li,
+html[data-nawa-custom-colors="1"] [data-testid="chat-message-model"] strong {
+  color: var(--nawa-text, #0f172a) !important;
+}
+
+html.dark [data-testid="chat-message-user"],
+html[data-nawa-custom-colors="1"] [data-testid="chat-message-user"] {
+  background-color: var(--nawa-bubble-user, var(--nawa-accent, #0f766e)) !important;
+  border-color: var(--nawa-border, transparent) !important;
+  color: #f8fafc !important;
+}
+
+/* Inputs & composer textarea */
+html.dark textarea,
+html.dark input[type="text"],
+html.dark input[type="number"],
+html.dark input[type="time"],
+html.dark select {
+  background-color: var(--nawa-bg) !important;
+  color: var(--nawa-text) !important;
+  border-color: var(--nawa-border) !important;
+}
+
+html.dark textarea::placeholder,
+html.dark input::placeholder {
+  color: var(--nawa-text-muted, #94a3b8) !important;
+}
+
+/* Luxury night gold accent highlight on active tabs and interactive accents */
+html[data-nawa-custom-colors="1"] .text-teal-700,
+html[data-nawa-custom-colors="1"] .text-teal-600 {
+  color: var(--nawa-accent, #0f766e) !important;
+}
+
+html.dark .bg-teal-50,
+html.dark .bg-teal-50\/40,
+html.dark .bg-teal-50\/50,
+html.dark .bg-teal-50\/60,
+html.dark .bg-teal-50\/70,
+html.dark .bg-teal-50\/80,
+html.dark .bg-emerald-50,
+html.dark .bg-emerald-50\/70 {
+  background-color: color-mix(in srgb, var(--nawa-accent, #10b981) 14%, transparent) !important;
+  color: var(--nawa-text) !important;
+}
+
+html.dark .border-teal-700\/25,
+html.dark .border-teal-600\/40 {
+  border-color: color-mix(in srgb, var(--nawa-accent, #10b981) 45%, transparent) !important;
+}
+
+html.dark .text-teal-700,
+html.dark .text-teal-800 {
+  color: var(--nawa-accent, #34d399) !important;
+}
+
+html.dark .border-teal-200,
+html.dark .border-teal-300,
+html.dark .border-teal-600 {
+  border-color: var(--nawa-accent, #34d399) !important;
+}
+
+/* Preserve readable white ink inside primary solid buttons */
+html.dark button.bg-teal-600,
+html.dark button.bg-teal-700,
+html.dark button.bg-emerald-600,
+html.dark button.bg-emerald-700 {
+  color: #ffffff !important;
+}
+
+/* DOM Controller Pro live layout & message bubble customization */
+main[data-nawa-main="1"] {
+  max-width: var(--nawa-chat-max-w, 56rem);
+}
+
+[data-testid="chat-message-model"] [data-testid="message-text-body"],
+[data-testid="chat-message-user"] [data-testid="message-text-body"] {
+  font-size: var(--nawa-msg-font-size, 15px);
+}
+
+html[data-nawa-custom-colors="1"] [data-testid="chat-message-model"] {
+  color: var(--nawa-model-text, var(--nawa-text, #0f172a)) !important;
+  border-color: var(--nawa-model-border, var(--nawa-border, #e2e8f0)) !important;
+}
+
+html[data-nawa-custom-colors="1"] [data-testid="chat-message-user"] {
+  color: var(--nawa-user-text, #f8fafc) !important;
+  border-color: var(--nawa-user-border, var(--nawa-border, transparent)) !important;
+}
+
+html.dark [data-testid="smart-control-center-modal"] > div,
+html[data-nawa-custom-colors="1"] [data-testid="smart-control-center-modal"] > div {
+  background-color: var(--nawa-surface, #ffffff) !important;
+  border-color: var(--nawa-border, #e2e8f0) !important;
+  color: var(--nawa-text, #0f172a) !important;
+}
