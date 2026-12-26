@@ -179,18 +179,18 @@ object NawaLiveScreenCapture {
         val h = out.height.toFloat()
         val canvas = Canvas(out)
 
-        // 1. Subtle 0..1000 coordinate ruler (edge ticks every 100 + very faint dashed hairlines at 250/500/750)
+        // 1. Ultra-clean 0..1000 coordinate ruler (edge ticks every 100 + faint dashed hairlines at 250/500/750)
         val dashedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(46, 45, 212, 191)
-            strokeWidth = 1.2f
-            pathEffect = DashPathEffect(floatArrayOf(10f, 10f), 0f)
+            color = Color.argb(26, 45, 212, 191)
+            strokeWidth = 1.0f
+            pathEffect = DashPathEffect(floatArrayOf(8f, 12f), 0f)
         }
         val tickBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(175, 15, 23, 42)
+            color = Color.argb(150, 15, 23, 42)
         }
         val tickTxtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(245, 94, 234, 212)
-            textSize = (w * 0.020f).coerceIn(12f, 20f)
+            color = Color.argb(235, 94, 234, 212)
+            textSize = (w * 0.018f).coerceIn(11f, 18f)
             isFakeBoldText = true
             textAlign = Paint.Align.CENTER
         }
@@ -200,18 +200,18 @@ object NawaLiveScreenCapture {
             canvas.drawLine(gx, 0f, gx, h, dashedPaint)
             canvas.drawLine(0f, gy, w, gy, dashedPaint)
         }
-        val tw = (w * 0.042f).coerceIn(32f, 46f)
-        val th = (w * 0.022f).coerceIn(16f, 22f)
+        val tw = (w * 0.038f).coerceIn(28f, 40f)
+        val th = (w * 0.020f).coerceIn(14f, 20f)
         for (tv in intArrayOf(100, 200, 300, 400, 500, 600, 700, 800, 900)) {
             val fx = w * (tv / 1000f)
             val fy = h * (tv / 1000f)
             canvas.drawRect(fx - tw / 2f, 0f, fx + tw / 2f, th, tickBgPaint)
-            canvas.drawText(tv.toString(), fx, th - 4f, tickTxtPaint)
+            canvas.drawText(tv.toString(), fx, th - 3f, tickTxtPaint)
             canvas.drawRect(0f, fy - th / 2f, tw, fy + th / 2f, tickBgPaint)
             canvas.drawText(tv.toString(), tw / 2f, fy + th * 0.25f, tickTxtPaint)
         }
 
-        // 2. Set-of-Mark (#N) numbered boxes for interactive nodes (matches screenSnapshot.nodes order!)
+        // 2. Non-obstructing Set-of-Mark (#N) boxes for key interactive controls (matches screenSnapshot.nodes order!)
         if (nodes != null && nodes.length() > 0 && screenWidth > 0 && screenHeight > 0) {
             val sx = w / screenWidth.toFloat()
             val sy = h / screenHeight.toFloat()
@@ -219,20 +219,20 @@ object NawaLiveScreenCapture {
             val placedBadges = mutableListOf<RectF>()
             val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.STROKE
-                strokeWidth = (w * 0.0028f).coerceIn(1.8f, 3.2f)
+                strokeWidth = (w * 0.0020f).coerceIn(1.4f, 2.2f)
             }
             val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.FILL
             }
             val badgeTxtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.WHITE
-                textSize = (w * 0.021f).coerceIn(13f, 22f)
+                textSize = (w * 0.017f).coerceIn(11f, 17f)
                 isFakeBoldText = true
                 textAlign = Paint.Align.CENTER
             }
             var drawnCount = 0
             for (i in 0 until nodes.length()) {
-                if (drawnCount >= 36) break
+                if (drawnCount >= 28) break
                 val n = nodes.optJSONObject(i) ?: continue
                 val clickable = n.optBoolean("clickable", false)
                 val editable = n.optBoolean("editable", false)
@@ -250,33 +250,35 @@ object NawaLiveScreenCapture {
                 val bottom = (m.groupValues[4].toFloat() * sy).coerceIn(0f, h)
                 val bw = right - left
                 val bh = bottom - top
-                if (bw < 18f || bh < 18f || (bw > w * 0.96f && bh > h * 0.85f)) continue
+                // Skip tiny icons so badges never hide short button text ("OK", "EN", "داكن", search icon)
+                if (bw < 34f || bh < 28f || (bw > w * 0.96f && bh > h * 0.85f)) continue
 
                 val label = order.toString()
-                val padX = (w * 0.008f).coerceIn(6f, 10f)
-                val badgeW = (badgeTxtPaint.measureText(label) + padX * 2f).coerceAtLeast(22f)
-                val badgeH = (badgeTxtPaint.textSize + 7f).coerceAtLeast(18f)
+                val padX = (w * 0.006f).coerceIn(4f, 8f)
+                val badgeW = (badgeTxtPaint.measureText(label) + padX * 2f).coerceAtLeast(18f)
+                val badgeH = (badgeTxtPaint.textSize + 5f).coerceAtLeast(15f)
+                // Prefer placing badge just above the top-left corner so the interior text remains 100% readable
                 val bx = left.coerceIn(0f, (w - badgeW).coerceAtLeast(0f))
-                val by = top.coerceIn(0f, (h - badgeH).coerceAtLeast(0f))
+                val by = if (top - badgeH >= th + 2f) top - badgeH else top.coerceIn(0f, (h - badgeH).coerceAtLeast(0f))
                 val badgeRect = RectF(bx, by, bx + badgeW, by + badgeH)
                 if (placedBadges.any { RectF.intersects(it, badgeRect) }) continue
                 placedBadges.add(badgeRect)
 
                 val strokeCol = when {
-                    editable || role == "search_box" -> Color.argb(230, 245, 158, 11)
-                    role == "card_or_video" -> Color.argb(210, 16, 185, 129)
-                    else -> Color.argb(215, 6, 182, 212)
+                    editable || role == "search_box" -> Color.argb(185, 245, 158, 11)
+                    role == "card_or_video" -> Color.argb(145, 16, 185, 129)
+                    else -> Color.argb(150, 6, 182, 212)
                 }
                 val bgCol = when {
-                    editable || role == "search_box" -> Color.argb(235, 180, 83, 9)
-                    role == "card_or_video" -> Color.argb(230, 4, 120, 87)
-                    else -> Color.argb(230, 14, 116, 144)
+                    editable || role == "search_box" -> Color.argb(205, 180, 83, 9)
+                    role == "card_or_video" -> Color.argb(190, 4, 120, 87)
+                    else -> Color.argb(190, 14, 116, 144)
                 }
                 boxPaint.color = strokeCol
                 badgeBgPaint.color = bgCol
-                canvas.drawRoundRect(RectF(left, top, right, bottom), 6f, 6f, boxPaint)
-                canvas.drawRoundRect(badgeRect, 5f, 5f, badgeBgPaint)
-                canvas.drawText(label, badgeRect.centerX(), badgeRect.bottom - 5f, badgeTxtPaint)
+                canvas.drawRoundRect(RectF(left, top, right, bottom), 5f, 5f, boxPaint)
+                canvas.drawRoundRect(badgeRect, 4f, 4f, badgeBgPaint)
+                canvas.drawText(label, badgeRect.centerX(), badgeRect.bottom - 3.5f, badgeTxtPaint)
                 drawnCount++
             }
         }

@@ -7188,16 +7188,18 @@ async function createApp() {
         const promptBody = [
           'You are a super-accurate visual UI & media locator for an Android screenshot.',
           'Coordinates use normalized 0..1000 scale across the FULL image (x=0 left edge, x=1000 right edge, y=0 top edge, y=1000 bottom edge).',
+          'NOTE: The screenshot has a helpful teal 0..1000 coordinate ruler drawn on the top/left edges (100..900) and small translucent numbered boxes (#1, #2, ...) marking some controls. Those ruler ticks and tiny #N badges are AI helper overlays — read the ruler accurately, and ignore the badges themselves when targeting the actual UI button/icon/input underneath.',
           'IGNORE any app mentioned in previous turns — inspect ONLY the pixels visible in THIS screenshot right now!',
           recentCtxLines ? `Recent pronoun context:\n${recentCtxLines}` : '',
           `Current screen app: ${String(screenSnapshot?.appLabel || screenSnapshot?.appPackage || 'visible screen')}`,
           `User request: "${userReq.slice(0, 280)}"`,
           `Target element to locate: "${targetDesc.slice(0, 220)}"`,
           'Scanning rules (CRITICAL):',
-          '1. Carefully scan EVERY corner and edge — especially tiny top-left/top-right toolbar buttons (e.g. "داكن", "EN", fullscreen, search icon, back arrow, "فتح ملف", tabs, switches) inside WebViews, HTML apps, Chrome/browsers, native apps, and games.',
-          '2. For VIDEO / SHORT / REEL / IMAGE requests in ANY app, browser, or website (YouTube, TikTok, Instagram, Facebook, Chrome, etc.): inspect EVERY visible thumbnail, face, clothing, glasses, color, object, overlaid text, Arabic/English title, duration badge, channel name, and position (first/second/third/left/right/top/bottom). SKIP ads labeled "إعلان"/"Ad"/"Sponsored" unless the user explicitly asks for an ad. Target the DEAD CENTER of the clickable thumbnail/video card itself (NOT the ⋮ menu, channel avatar, or Subscribe button!).',
-          '3. Ignore any floating dark Nawa overlay card if visible.',
-          '4. Return ONLY strict JSON: {"found":boolean,"box_2d":[ymin,xmin,ymax,xmax],"xNorm":number,"yNorm":number,"confidence":number,"matchedLabel":string}',
+          '1. Carefully scan EVERY corner, header, toolbar, bottom bar, and center — especially small buttons, icons, tabs, magnifying-glass search icons, URL/search bars, Arabic/English labels (e.g. "داكن", "EN", "بحث", "إرسال", "حفظ", "تحديث", "موافق", "فتح ملف"), inside WebViews, HTML apps, Chrome/browsers, native apps, dialogs, and games.',
+          '2. If the target is a SEARCH BAR / SEARCH INPUT / SEARCH ICON, pinpoint the exact center of the text input field or magnifying-glass icon (NEVER a random video title or link!).',
+          '3. For VIDEO / SHORT / REEL / IMAGE requests: inspect EVERY visible thumbnail, title, face, clothing, color, overlaid text, and position. SKIP ads labeled "إعلان"/"Ad"/"Sponsored". Target the DEAD CENTER of the thumbnail/video card itself (NOT the ⋮ menu or channel avatar!).',
+          '4. Ignore any floating dark Nawa overlay card if visible.',
+          '5. Return ONLY strict JSON: {"found":boolean,"box_2d":[ymin,xmin,ymax,xmax],"xNorm":number,"yNorm":number,"confidence":number,"matchedLabel":string}',
           'Only set found=false if the element/video is genuinely NOT visible anywhere in this screenshot.',
         ].filter(Boolean).join('\n');
 
@@ -7398,9 +7400,10 @@ async function createApp() {
             const shouldVerifyVisually =
               !hasUsableCoords(act) ||
               (actType === 'tap_text' && !existsInTree) ||
-              (isVisualDescriptionTarget && !existsInTree);
+              (isVisualDescriptionTarget && !existsInTree) ||
+              (targetHint.length >= 2 && !existsInTree);
             if (shouldVerifyVisually && targetHint) {
-              const g = await groundTargetOnLiveFrame(targetHint, effectivePrompt, 0.28);
+              const g = await groundTargetOnLiveFrame(targetHint, effectivePrompt, 0.25);
               if (g.found && g.xNorm !== undefined && g.yNorm !== undefined) {
                 act.xNorm = g.xNorm;
                 act.yNorm = g.yNorm;
@@ -7414,8 +7417,8 @@ async function createApp() {
         }
 
         // Rescue false "not found" refusals (including "ما قدرت ألقى زر داكن/فاتح" / video misses),
-        // blocked off-app hallucinations, and missed tap requests!
-        const looksLikeTapRequest = /(?:اضغط|اضغطي|دوس|دوسي|انقر|انقري|اكبس|اكبسي|كليك|اختار|اختاري|فعل|فعلي|بدل|بدلي|حول|حولي|داكن|فاتح|مظهر|ليلي|نهاري|شغل|شغلي|افتح|افتحي|طق|طقي|فيديو|مقطع|شورت|سورتش|ريل|\btap\b|\bclick\b|\bpress\b|\bplay\b)/i.test(
+        // blocked off-app hallucinations, and missed tap/search requests!
+        const looksLikeTapRequest = /(?:اضغط|اضغطي|دوس|دوسي|انقر|انقري|اكبس|اكبسي|كليك|اختار|اختاري|فعل|فعلي|بدل|بدلي|حول|حولي|داكن|فاتح|مظهر|ليلي|نهاري|شغل|شغلي|افتح|افتحي|طق|طقي|فيديو|مقطع|شورت|سورتش|ريل|زر|\btap\b|\bclick\b|\bpress\b|\bplay\b)/i.test(
           normalizedPrompt
         );
         const looksLikeNotFoundReply = /(?:لم\s*اتمكن|لم\s*أتمكن|لم\s*اجد|لم\s*أجد|لا\s*يوجد|لا\s*اجد|لا\s*أجد|غير\s*موجود|غير\s*ظاهر|تعذر\s*العثور|تعذرت|ما\s*لقيت|ما\s*قدرت\s*القى|ما\s*قدرت\s*ألقى|مش\s*موجود|مو\s*موجود|ما\s*في\s*زر|مافي\s*زر|لا\s*ارى|لا\s*أرى|ما\s*اشوف|ما\s*أشوف|لا\s*استطيع|لا\s*أستطيع|بذلك\s*الاسم|بذالك\s*الاسم|وين\s*تقصد|اين\s*تقصد|أين\s*تقصد|متجر\s*بلاي)/i.test(
@@ -7423,7 +7426,7 @@ async function createApp() {
         );
         const isPureQuestion = /^[؟?]|\b(?:ما هو|ما هي|وش هو|وش هي|ليش|لماذا|كيف|اشرح)\b/i.test(normalizedPrompt) && !looksLikeTapRequest;
         if (deviceActions.length === 0 && !isPureQuestion && (looksLikeTapRequest || looksLikeNotFoundReply || skydiveBlockedLeavingAction)) {
-          const g = await groundTargetOnLiveFrame(effectivePrompt, effectivePrompt, 0.28);
+          const g = await groundTargetOnLiveFrame(effectivePrompt, effectivePrompt, 0.24);
           if (g.found && g.xNorm !== undefined && g.yNorm !== undefined) {
             const label = g.matchedLabel || 'العنصر المطلوب';
             deviceActions.push({

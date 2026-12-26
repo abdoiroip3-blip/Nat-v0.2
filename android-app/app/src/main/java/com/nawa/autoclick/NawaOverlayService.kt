@@ -73,6 +73,7 @@ class NawaOverlayService : Service() {
     private val cancelLoop = AtomicBoolean(false)
     @Volatile private var pendingSteerPrompt: String? = null
     @Volatile private var lastObservedPackage: String = ""
+    @Volatile private var lastObservedFingerprint: String = ""
     @Volatile private var lastFrameSourceMode: String = "accessibility_snapshot"
     @Volatile private var lastCapturedScreenSnap: JSONObject? = null
     @Volatile private var liveProjectionPromptedThisSession: Boolean = false
@@ -1308,12 +1309,12 @@ class NawaOverlayService : Service() {
             // Zero Accessibility takeScreenshot rate limits, instant clean 1080p frame annotated with 0..1000 ruler + #N SoM tags!
             if (NawaLiveScreenCapture.isActive()) {
                 val seqBeforeHide = NawaLiveScreenCapture.getLatestFrameSeq()
-                val liveShot = runWithOverlayHidden(120L) {
+                val liveShot = runWithOverlayHidden(180L) {
                     NawaLiveScreenCapture.captureFreshFrameBase64(
                         afterSeq = seqBeforeHide,
                         maxW = 1080,
                         quality = 82,
-                        timeoutMs = 620L,
+                        timeoutMs = 780L,
                         nodesJson = snapNodes,
                         screenW = snapW,
                         screenH = snapH,
@@ -1328,7 +1329,7 @@ class NawaOverlayService : Service() {
             // FALLBACK: AccessibilityService.takeScreenshot() (Android 11+) with 0..1000 ruler + #N SoM tags!
             if (a11y == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
             lastFrameSourceMode = "accessibility_snapshot"
-            var shot = runWithOverlayHidden(320L) {
+            var shot = runWithOverlayHidden(300L) {
                 a11y.captureScreenshotBase64(1080, 82, true, snapNodes, snapW, snapH)
             }
             var retries = 0
@@ -1406,22 +1407,37 @@ class NawaOverlayService : Service() {
                     }
 
                     val a11y = NawaAccessibilityService.instance
-                    var screenSnap = a11y?.captureScreenSnapshotJson()
-                    if (a11y != null && (screenSnap == null || (screenSnap.optJSONArray("nodes")?.length() ?: 0) == 0)) {
-                        try { Thread.sleep(180L) } catch (_: Throwable) {}
-                        screenSnap = a11y.captureScreenSnapshotJson()
+                    // Capture fresh screenSnapshot + screenshot together WITH overlay hidden so the AI ALWAYS sees the exact live page!
+                    var screenSnap: JSONObject? = null
+                    var shotB64: String? = null
+                    val canCaptureLive = NawaLiveScreenCapture.isActive()
+                    runWithOverlayHidden(180L) {
+                        screenSnap = a11y?.captureScreenSnapshotJson()
+                        if (a11y != null && (screenSnap == null || (screenSnap?.optJSONArray("nodes")?.length() ?: 0) == 0)) {
+                            try { Thread.sleep(160L) } catch (_: Throwable) {}
+                            screenSnap = a11y.captureScreenSnapshotJson()
+                        }
+                        val tmpNodes = screenSnap?.optJSONArray("nodes")?.length() ?: 0
+                        val tmpPkg = screenSnap?.optString("appPackage", "").orEmpty()
+                        val wantsShotNow = (a11y != null || canCaptureLive) && (step >= 2 || needsScreenshotForPrompt(activePrompt, tmpNodes, tmpPkg))
+                        if (wantsShotNow) {
+                            shotB64 = captureScreenshotHidingOverlay(a11y, screenSnap)
+                        }
                     }
                     val beforeFingerprint = computeScreenFingerprint(screenSnap)
                     val currentPkg = screenSnap?.optString("appPackage", "").orEmpty()
                     val nodeCount = screenSnap?.optJSONArray("nodes")?.length() ?: 0
                     val appSwitched = currentPkg.isNotEmpty() && lastObservedPackage.isNotEmpty() && currentPkg != lastObservedPackage
+                    val pageChanged = beforeFingerprint.isNotEmpty() && lastObservedFingerprint.isNotEmpty() && beforeFingerprint != lastObservedFingerprint
                     if (currentPkg.isNotEmpty()) {
                         lastObservedPackage = currentPkg
                     }
-                    // Never poison the model with stale history from a DIFFERENT app (e.g. YouTube -> Script Previewer)
-                    // or with prior refusal turns ("لم أتمكن / ما قدرت ألقى")!
+                    if (beforeFingerprint.isNotEmpty()) {
+                        lastObservedFingerprint = beforeFingerprint
+                    }
+                    // Clear stale history whenever app OR page changes (prevents seeing old tabs/screens!)
                     val cleanHistoryForStep = JSONArray()
-                    if (!appSwitched && historyArr.length() > 0) {
+                    if (!appSwitched && !pageChanged && historyArr.length() > 0) {
                         val hStart = (historyArr.length() - 2).coerceAtLeast(0)
                         for (hi in hStart until historyArr.length()) {
                             val hItem = historyArr.optJSONObject(hi) ?: continue
@@ -1434,9 +1450,7 @@ class NawaOverlayService : Service() {
                         }
                     }
                     lastCapturedScreenSnap = screenSnap
-                    val canCaptureLive = NawaLiveScreenCapture.isActive()
                     val wantsShot = (a11y != null || canCaptureLive) && (step >= 2 || needsScreenshotForPrompt(activePrompt, nodeCount, currentPkg))
-                    val shotB64 = if (wantsShot) captureScreenshotHidingOverlay(a11y, screenSnap) else null
                     val beforeVisualHash = if (canCaptureLive) NawaLiveScreenCapture.getLatestVisualHash() else 0L
                     if (shotB64.isNullOrBlank() && wantsShot) {
                         val reason = a11y?.lastScreenshotStatus ?: "no_capture"
@@ -1736,7 +1750,13 @@ class NawaOverlayService : Service() {
                     }
                     val canVisualRetry = step < maxSteps && visualRetriesUsed < 1 && stepExecutedCount == 0 && !cancelLoop.get() &&
                         !anyActionExecutedOverall &&
-                        executedLog.any { it.contains("text node not found") || it.contains("NOT ON CURRENT VISIBLE SCREEN") }
+                        executedLog.any {
+                            it.contains("text node not found") ||
+                            it.contains("NOT ON CURRENT VISIBLE SCREEN") ||
+                            it.contains("search(") ||
+                            it.contains("text(") ||
+                            it.contains("-> failed")
+                        }
                     if (canVisualRetry) {
                         visualRetriesUsed += 1
                     }

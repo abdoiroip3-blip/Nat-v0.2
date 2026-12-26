@@ -1531,39 +1531,72 @@ class NawaAccessibilityService : AccessibilityService() {
 
     private fun findSearchTriggerNode(root: AccessibilityNodeInfo?): NodeMatch? {
         if (root == null) return null
-        val keywords = listOf(
-            "بحث", "ابحث", "البحث عن التطبيقات", "البحث في التطبيقات", "search apps", "search games",
-            "search", "search_button", "search_bar", "search_box", "search_tab", "bottom_nav_search",
-            "search_box_text", "menu_item_search", "url_bar", "omnibox", "location_bar",
-            "mozac_browser_toolbar_url_view", "toolbar_url", "search_src_text", "search_edit",
-            "search_input", "address_bar", "find", "عنوان الويب", "اكتب عنوان", "search or type",
-            "بحث في play", "search play"
+        val (rw, rh) = getRealScreenSize()
+        val exactLabels = setOf(
+            "بحث", "ابحث", "ابحثي", "البحث", "search", "find", "عدسه", "عدسة",
+            "search or type", "search or type url", "search or type web address",
+            "بحث او كتابه عنوان ويب", "بحث أو كتابة عنوان ويب", "عنوان الويب", "اكتب عنوان",
+            "البحث في التطبيقات", "البحث عن التطبيقات", "search apps", "search games",
+            "بحث في play", "search play", "ask google", "search youtube", "بحث في youtube",
+            "بحث في يوتيوب", "ابحث في يوتيوب"
+        )
+        val idKeywords = listOf(
+            "url_bar", "omnibox", "location_bar", "toolbar_url", "address_bar",
+            "mozac_browser_toolbar_url_view", "search_src_text", "search_edit",
+            "search_input", "search_box_text", "search_box", "search_bar",
+            "search_button", "search_btn", "menu_item_search", "search_icon",
+            "search_tab", "bottom_nav_search", "home_search", "search_plate",
+            "fake_search_box", "search_container"
         )
         var best: NodeMatch? = null
         fun walk(node: AccessibilityNodeInfo?) {
             if (node == null) return
-            val text = node.text?.toString()?.trim().orEmpty()
-            val desc = node.contentDescription?.toString()?.trim().orEmpty()
-            val rid = node.viewIdResourceName?.substringAfterLast("/")?.trim().orEmpty()
-            val tn = normArabic(text)
-            val dn = normArabic(desc)
-            val combined = normArabic("$text $desc $rid")
-            var score = 0
-            if (node.isEditable && keywords.any { combined.contains(it) }) {
-                score = 130
-            } else if (tn == "بحث" || dn == "بحث" || tn == "search" || dn == "search") {
-                score = if (node.isClickable) 115 else 90
-            } else if (keywords.any { combined.contains(it) }) {
-                score = if (node.isClickable) 100 else 72
-            }
-            if (score > 0) {
-                val rect = Rect()
-                node.getBoundsInScreen(rect)
-                if (!rect.isEmpty && rect.width() > 8 && rect.height() > 8) {
-                    val label = text.ifEmpty { desc.ifEmpty { "بحث" } }
-                    val cand = NodeMatch(score, node, rect.centerX().toFloat(), rect.centerY().toFloat(), label)
-                    if (best == null || cand.score > best!!.score) {
-                        best = cand
+            if (node.isVisibleToUser) {
+                val text = node.text?.toString()?.trim().orEmpty()
+                val desc = node.contentDescription?.toString()?.trim().orEmpty()
+                val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    node.hintText?.toString()?.trim().orEmpty()
+                } else ""
+                val rid = node.viewIdResourceName?.substringAfterLast("/")?.trim().orEmpty().lowercase()
+                val tn = normArabic(text)
+                val dn = normArabic(desc)
+                val hn = normArabic(hint)
+                val shortLabel = tn.length <= 36 && dn.length <= 42
+                val isSearchId = rid.isNotEmpty() && idKeywords.any { rid == it || rid.contains(it) }
+                val isExactLabel = exactLabels.any { lbl ->
+                    tn == lbl || dn == lbl || (hn.isNotEmpty() && hn == lbl)
+                }
+                val isPrefixLabel = shortLabel && (
+                    tn.startsWith("بحث في") || tn.startsWith("ابحث عن") || tn.startsWith("search ") ||
+                    dn.startsWith("بحث في") || dn.startsWith("ابحث عن") || dn.startsWith("search ") ||
+                    hn.startsWith("بحث") || hn.startsWith("ابحث") || hn.startsWith("search")
+                )
+                var score = 0
+                if (node.isEditable && (isSearchId || isExactLabel || isPrefixLabel)) {
+                    score = 160
+                } else if (isSearchId) {
+                    score = if (node.isClickable || node.isEditable) 135 else 95
+                } else if (isExactLabel) {
+                    score = if (node.isClickable) 128 else 92
+                } else if (isPrefixLabel) {
+                    score = if (node.isClickable) 112 else 82
+                }
+                if (score > 0) {
+                    val rect = Rect()
+                    node.getBoundsInScreen(rect)
+                    val validBox = !rect.isEmpty &&
+                        rect.width() in 16..rw &&
+                        rect.height() in 16..(rh * 0.25).toInt() &&
+                        rect.right > 0 && rect.left < rw &&
+                        rect.bottom > 0 && rect.top < rh
+                    if (validBox) {
+                        // Prefer top toolbar / omnibox / bottom nav search tabs over mid-page noise
+                        if (rect.centerY() < rh * 0.22f || rect.centerY() > rh * 0.85f) score += 14
+                        val label = text.ifEmpty { desc.ifEmpty { hint.ifEmpty { "بحث" } } }
+                        val cand = NodeMatch(score, node, rect.centerX().toFloat(), rect.centerY().toFloat(), label)
+                        if (best == null || cand.score > best!!.score) {
+                            best = cand
+                        }
                     }
                 }
             }
@@ -1576,14 +1609,16 @@ class NawaAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Always resolves the real target app/game/browser window UNDERNEATH Nawa's overlay.
-     * Fixes the critical Android bug where typing into Nawa's floating EditText caused
-     * rootInActiveWindow to return com.nawa.autoclick instead of YouTube/Chrome/games!
+     * Returns ALL visible foreground non-Nawa app windows (dialogs/popups/bottom-sheets FIRST,
+     * followed by the main fullscreen app window), so popups and confirmation sheets are NEVER missed!
      */
-    private fun getTargetAppRoot(): AccessibilityNodeInfo? {
+    private fun getTargetAppWindows(): List<AccessibilityNodeInfo> {
+        val result = mutableListOf<AccessibilityNodeInfo>()
         try {
             val allWindows = windows
             if (!allWindows.isNullOrEmpty()) {
+                val (rw, rh) = getRealScreenSize()
+                val rect = Rect()
                 val appWindows = allWindows
                     .filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
                     .sortedWith(
@@ -1599,21 +1634,33 @@ class NawaAccessibilityService : AccessibilityService() {
                         if (systemUiFallback == null) systemUiFallback = r
                         continue
                     }
+                    try { w.getBoundsInScreen(rect) } catch (_: Throwable) { rect.set(0, 0, rw, rh) }
+                    if (rect.width() < rw * 0.15f && rect.height() < rh * 0.15f) continue
                     try { r.refresh() } catch (_: Throwable) {}
-                    return r
+                    result.add(r)
+                    if (result.size >= 3) break
                 }
-                if (systemUiFallback != null) {
+                if (result.isEmpty() && systemUiFallback != null) {
                     try { systemUiFallback.refresh() } catch (_: Throwable) {}
-                    return systemUiFallback
+                    result.add(systemUiFallback)
                 }
             }
         } catch (_: Throwable) {}
-        val fallback = try { rootInActiveWindow } catch (_: Throwable) { null }
-        if (fallback != null && fallback.packageName?.toString() != packageName) {
-            try { fallback.refresh() } catch (_: Throwable) {}
-            return fallback
+        if (result.isEmpty()) {
+            val fallback = try { rootInActiveWindow } catch (_: Throwable) { null }
+            if (fallback != null && fallback.packageName?.toString() != packageName) {
+                try { fallback.refresh() } catch (_: Throwable) {}
+                result.add(fallback)
+            }
         }
-        return null
+        return result
+    }
+
+    /**
+     * Always resolves the real target app/game/browser window UNDERNEATH Nawa's overlay.
+     */
+    private fun getTargetAppRoot(): AccessibilityNodeInfo? {
+        return getTargetAppWindows().firstOrNull()
     }
 
     private fun getKeyboardRoot(): AccessibilityNodeInfo? {
@@ -1629,23 +1676,34 @@ class NawaAccessibilityService : AccessibilityService() {
     }
 
     private fun ensureEditableNodeVisible(openSearchIfMissing: Boolean): AccessibilityNodeInfo? {
-        var root = getTargetAppRoot() ?: return null
-        var target = findEditableNode(root)
-        if (target != null) return target
-
+        var wins = getTargetAppWindows()
+        for (w in wins) {
+            val target = findEditableNode(w)
+            if (target != null) return target
+        }
         if (openSearchIfMissing) {
-            // Up to 2 taps (e.g. Play Store bottom Search tab -> top "البحث عن التطبيقات والألعاب" bar)
             var lastCoords = ""
             repeat(2) {
-                val trigger = findSearchTriggerNode(root) ?: return@repeat
+                wins = getTargetAppWindows()
+                if (wins.isEmpty()) return@repeat
+                var bestTrigger: NodeMatch? = null
+                for (w in wins) {
+                    val t = findSearchTriggerNode(w)
+                    if (t != null && (bestTrigger == null || t.score > bestTrigger!!.score)) {
+                        bestTrigger = t
+                    }
+                }
+                val trigger = bestTrigger ?: return@repeat
                 val coordsKey = "\${trigger.cx.toInt() / 24}_\${trigger.cy.toInt() / 24}"
                 if (coordsKey == lastCoords) return@repeat
                 lastCoords = coordsKey
                 tryClickNodeOrTap(trigger.node, trigger.cx, trigger.cy, "فتح البحث")
-                sleepQuietly(920)
-                root = getTargetAppRoot() ?: return null
-                target = findEditableNode(root)
-                if (target != null) return target
+                sleepQuietly(760)
+                wins = getTargetAppWindows()
+                for (w in wins) {
+                    val target = findEditableNode(w)
+                    if (target != null) return target
+                }
             }
         }
         return null
@@ -1680,51 +1738,16 @@ class NawaAccessibilityService : AccessibilityService() {
         }
 
         var typed = false
-        val activeTarget = target ?: getTargetAppRoot()?.let { findEditableNode(it) }
+        val activeTarget = target ?: getTargetAppWindows().firstNotNullOfOrNull { findEditableNode(it) }
         if (activeTarget != null) {
-            // Stage 2: Progressive visible typing via ACTION_SET_TEXT (char-by-char for <=36 chars, word-by-word for longer)
-            val useWords = text.length > 36
-            val steps = mutableListOf<String>()
-            if (useWords) {
-                val words = text.split(" ")
-                val sb = StringBuilder()
-                for (idx in words.indices) {
-                    if (idx > 0) sb.append(" ")
-                    sb.append(words[idx])
-                    steps.add(sb.toString())
-                }
-            } else {
-                var i = 0
-                val sb = StringBuilder()
-                while (i < text.length) {
-                    val cp = text.codePointAt(i)
-                    val chLen = Character.charCount(cp)
-                    sb.append(text.substring(i, i + chLen))
-                    steps.add(sb.toString())
-                    i += chLen
-                }
+            // Stage 2: INSTANT single-shot ACTION_SET_TEXT (reliable in Chrome omnibox, YouTube, Play Store, WebViews!)
+            val fullArgs = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
             }
-            val perStepMs = if (useWords) {
-                (2200L / steps.size.coerceAtLeast(1)).coerceIn(110L, 190L)
-            } else {
-                (2100L / steps.size.coerceAtLeast(1)).coerceIn(48L, 86L)
-            }
-            var progressiveOk = false
-            for (partial in steps) {
-                val stepArgs = Bundle().apply {
-                    putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, partial)
-                }
-                if (activeTarget.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, stepArgs)) {
-                    progressiveOk = true
-                    val cursorLabel = "⌨️ \${partial.takeLast(20)}"
-                    NawaVisualCursor.showTyping(this, boxX, boxY, cursorLabel)
-                    sleepQuietly(perStepMs)
-                } else {
-                    break
-                }
-            }
-            if (progressiveOk) {
-                sleepQuietly(160)
+            val setOk = activeTarget.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, fullArgs)
+            if (setOk) {
+                NawaVisualCursor.showTyping(this, boxX, boxY, "⌨️ \${text.take(22)}")
+                sleepQuietly(200)
                 try { activeTarget.refresh() } catch (_: Throwable) {}
                 val afterText = activeTarget.text?.toString().orEmpty()
                 if (afterText.contains(text.take(6)) || afterText.isNotBlank()) {
@@ -1738,14 +1761,20 @@ class NawaAccessibilityService : AccessibilityService() {
                     clipboard.setPrimaryClip(ClipData.newPlainText("nawa", text))
                     activeTarget.performAction(AccessibilityNodeInfo.ACTION_CLICK)
                     activeTarget.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
-                    sleepQuietly(220)
+                    sleepQuietly(180)
+                    // Select existing text if possible before pasting so old URLs don't stay stuck
+                    val selAll = Bundle().apply {
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_START_INT, 0)
+                        putInt(AccessibilityNodeInfo.ACTION_ARGUMENT_SELECTION_END_INT, (activeTarget.text?.length ?: 0))
+                    }
+                    try { activeTarget.performAction(AccessibilityNodeInfo.ACTION_SET_SELECTION, selAll) } catch (_: Throwable) {}
                     typed = activeTarget.performAction(AccessibilityNodeInfo.ACTION_PASTE)
                 } catch (_: Throwable) {}
             }
         }
 
         if (typed && submit) {
-            sleepQuietly(520)
+            sleepQuietly(380)
             lastSubmitSucceeded = submitActiveInput(activeTarget)
         }
         return typed
@@ -1755,45 +1784,13 @@ class NawaAccessibilityService : AccessibilityService() {
         // 1. Nawa Keyboard dedicated magnifying-glass Search key action if active
         val ime = NawaInputMethodService.instance
         if (ime != null && ime.pressSearchKey()) {
-            NawaVisualCursor.showStatus(this, "🔍 ضغط زر البحث", 1100L)
+            NawaVisualCursor.showStatus(this, "🔍 ضغط زر البحث", 1000L)
             return true
         }
-        // 2. Tap the magnifying-glass Search/Go/Enter key directly on the visible soft keyboard (Gboard / Samsung Keyboard)!
         val kbRoot = getKeyboardRoot()
-        if (kbRoot != null) {
-            val kbHit = findBestNodeInRoot(
-                kbRoot,
-                listOf(
-                    "key_pos_ime_action", "ime_action", "search_button",
-                    "search", "بحث", "بحث في", "عدسه", "go", "enter", "send", "ارسال", "انتقال", "ادخال", "done", "تم"
-                )
-            )
-            if (kbHit != null) {
-                val tapped = tryClickNodeOrTap(kbHit.first, kbHit.second, kbHit.third, "🔍 زر البحث")
-                if (tapped) return true
-            }
-        }
-        // 3. Look for a visible search/go/send button on the app screen itself (excluding the editable input box and giant containers)
-        val appRoot = getTargetAppRoot()
-        if (appRoot != null) {
-            val (rw, rh) = getRealScreenSize()
-            val hit = findBestNodeInRoot(
-                appRoot,
-                listOf("search_btn", "search_button", "submit", "search_go_btn", "بحث", "search", "عدسه", "go", "send", "ارسال", "انتقال", "enter")
-            )
-            if (hit != null && hit.first != target) {
-                val rect = Rect()
-                hit.first.getBoundsInScreen(rect)
-                val reasonableButton = !rect.isEmpty && rect.width() < rw * 0.45 && rect.height() < rh * 0.14
-                if (!rect.isEditableSafe(hit.first) && reasonableButton) {
-                    val tapped = tryClickNodeOrTap(hit.first, hit.second, hit.third, "🔍 زر البحث")
-                    if (tapped) return true
-                }
-            }
-        }
-        // 4. API 30+ ACTION_IME_ENTER directly on the editable node (with visible cursor feedback on Search key!)
+        // 2. API 30+ ACTION_IME_ENTER directly on the editable node (safest — NEVER clicks random page links!)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val node = target ?: getTargetAppRoot()?.let { findEditableNode(it) }
+            val node = target ?: getTargetAppWindows().firstNotNullOfOrNull { findEditableNode(it) }
             if (node != null) {
                 val kbRect = Rect()
                 kbRoot?.getBoundsInScreen(kbRect)
@@ -1802,32 +1799,52 @@ class NawaAccessibilityService : AccessibilityService() {
                 val enterY = if (hasKbCoords) kbRect.bottom - kbRect.height() * 0.13f else -1f
                 if (node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)) {
                     if (hasKbCoords) {
-                        NawaVisualCursor.showTap(this, enterX, enterY, "🔍 زر البحث", 420L)
+                        NawaVisualCursor.showTap(this, enterX, enterY, "🔍 زر البحث", 380L)
                     } else {
-                        NawaVisualCursor.showStatus(this, "🔍 ضغط زر البحث", 1100L)
+                        NawaVisualCursor.showStatus(this, "🔍 ضغط زر البحث", 1000L)
                     }
-                    // Verify after a short wait whether the keyboard dismissed; if still open in a browser/app, also tap Search key physically!
-                    sleepQuietly(420)
-                    val stillKb = getKeyboardRoot()
-                    if (stillKb != null && hasKbCoords) {
-                        val kbNow = Rect()
-                        stillKb.getBoundsInScreen(kbNow)
-                        if (!kbNow.isEmpty && kbNow.height() > 140) {
-                            performTap(kbNow.right - kbNow.width() * 0.10f, kbNow.bottom - kbNow.height() * 0.13f, 65L, "🔍 زر البحث")
-                        }
-                    }
+                    sleepQuietly(380)
                     return true
                 }
             }
         }
-        // 5. Fallback: physically tap the bottom-right Search/Enter magnifying-glass key of the visible soft keyboard
+        // 3. Tap the magnifying-glass Search/Go/Enter key strictly on the VISIBLE SOFT KEYBOARD (Gboard / Samsung)
         if (kbRoot != null) {
+            val kbHit = findBestNodeInRoot(
+                kbRoot,
+                listOf(
+                    "key_pos_ime_action", "ime_action", "search_button",
+                    "search", "بحث", "عدسه", "go", "enter", "send", "ارسال", "انتقال", "ادخال", "done", "تم"
+                )
+            )
+            if (kbHit != null) {
+                val tapped = tryClickNodeOrTap(kbHit.first, kbHit.second, kbHit.third, "🔍 زر البحث")
+                if (tapped) return true
+            }
             val kbRect = Rect()
             kbRoot.getBoundsInScreen(kbRect)
             if (!kbRect.isEmpty && kbRect.height() > 140) {
                 val enterX = kbRect.right - kbRect.width() * 0.10f
                 val enterY = kbRect.bottom - kbRect.height() * 0.13f
                 return performTap(enterX, enterY, 65L, "🔍 زر البحث")
+            }
+        }
+        // 4. Only if keyboard is closed: look for a STRICT dedicated search/submit button ID (NEVER substring "go"!)
+        val appRoot = getTargetAppRoot()
+        if (appRoot != null) {
+            val (rw, rh) = getRealScreenSize()
+            val hit = findBestNodeInRoot(
+                appRoot,
+                listOf("search_btn", "search_button", "search_go_btn", "submit_btn", "search_submit")
+            )
+            if (hit != null && hit.first != target) {
+                val rect = Rect()
+                hit.first.getBoundsInScreen(rect)
+                val reasonableButton = !rect.isEmpty && rect.width() < rw * 0.42 && rect.height() < rh * 0.12
+                if (!rect.isEditableSafe(hit.first) && reasonableButton) {
+                    val tapped = tryClickNodeOrTap(hit.first, hit.second, hit.third, "🔍 زر البحث")
+                    if (tapped) return true
+                }
             }
         }
         return false
@@ -1837,15 +1854,42 @@ class NawaAccessibilityService : AccessibilityService() {
         return node.isEditable && !this.isEmpty
     }
 
-    private fun findEditableNode(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
-        if (node == null) return null
-        if (node.isEditable && node.isFocused) return node
-        for (i in 0 until node.childCount) {
-            val found = findEditableNode(node.getChild(i))
-            if (found != null) return found
+    private fun findEditableNode(root: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (root == null) return null
+        val (rw, rh) = getRealScreenSize()
+        var bestNode: AccessibilityNodeInfo? = null
+        var bestScore = -1
+        val rect = Rect()
+        fun walk(node: AccessibilityNodeInfo?) {
+            if (node == null) return
+            if (node.isVisibleToUser && node.isEditable) {
+                node.getBoundsInScreen(rect)
+                val onScreen = !rect.isEmpty &&
+                    rect.width() >= 24 && rect.height() >= 18 &&
+                    rect.right > 0 && rect.left < rw &&
+                    rect.bottom > 0 && rect.top < rh
+                if (onScreen) {
+                    val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) node.hintText?.toString().orEmpty() else ""
+                    val meta = normArabic("\${node.text?.toString().orEmpty()} \${node.contentDescription?.toString().orEmpty()} $hint \${node.viewIdResourceName.orEmpty()}")
+                    var score = 20
+                    if (node.isFocused) score += 100
+                    if (meta.contains("search") || meta.contains("بحث") || meta.contains("url") || meta.contains("omnibox") || meta.contains("location") || meta.contains("query") || meta.contains("عنوان")) {
+                        score += 80
+                    }
+                    if (rect.centerY() < rh * 0.35f) score += 25
+                    if (rect.width() >= rw * 0.25f) score += 15
+                    if (score > bestScore) {
+                        bestScore = score
+                        bestNode = node
+                    }
+                }
+            }
+            for (i in 0 until node.childCount) {
+                walk(node.getChild(i))
+            }
         }
-        if (node.isEditable) return node
-        return null
+        walk(root)
+        return bestNode
     }
 
     private fun tryClickNodeOrTap(node: AccessibilityNodeInfo, cx: Float, cy: Float, label: String = ""): Boolean {
@@ -1977,9 +2021,14 @@ class NawaAccessibilityService : AccessibilityService() {
     }
 
     private fun findBestNodeByText(rawTarget: String): Quadruple<AccessibilityNodeInfo, Float, Float, String>? {
-        val root = getTargetAppRoot() ?: return null
+        val wins = getTargetAppWindows()
+        if (wins.isEmpty()) return null
         val synonyms = expandTargetSynonyms(rawTarget)
-        return findBestNodeInRoot(root, synonyms)
+        for (w in wins) {
+            val hit = findBestNodeInRoot(w, synonyms)
+            if (hit != null) return hit
+        }
+        return null
     }
 
     private data class Quadruple<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
@@ -2005,9 +2054,10 @@ class NawaAccessibilityService : AccessibilityService() {
     }
 
     fun captureScreenSnapshotJson(): JSONObject? {
-        val root = getTargetAppRoot() ?: return null
-        try { root.refresh() } catch (_: Throwable) {}
+        val wins = getTargetAppWindows()
+        val root = wins.firstOrNull() ?: return null
         val collected = mutableListOf<JSONObject>()
+        val seenKeys = mutableSetOf<String>()
         val rect = Rect()
         val maxNodes = 220
         val (rw, rh) = getRealScreenSize()
@@ -2025,20 +2075,23 @@ class NawaAccessibilityService : AccessibilityService() {
                 val longClickable = node.isLongClickable
                 val editable = node.isEditable
                 val scrollable = node.isScrollable
-                if (text.isNotEmpty() || desc.isNotEmpty() || hint.isNotEmpty() || editable || (clickable && rid.isNotEmpty())) {
-                    node.getBoundsInScreen(rect)
-                    val cx = rect.centerX()
-                    val cy = rect.centerY()
-                    val onScreen = !rect.isEmpty &&
-                        rect.right > 0 && rect.left < rw &&
-                        rect.bottom > 0 && rect.top < rh &&
-                        cx in 1 until rw && cy in 1 until rh
-                    if (onScreen) {
+                node.getBoundsInScreen(rect)
+                val cx = rect.centerX()
+                val cy = rect.centerY()
+                val onScreen = !rect.isEmpty &&
+                    rect.width() >= 14 && rect.height() >= 14 &&
+                    rect.right > 0 && rect.left < rw &&
+                    rect.bottom > 0 && rect.top < rh &&
+                    cx in 1 until rw && cy in 1 until rh
+                val smallClickableControl = clickable && rect.width() in 28..(rw * 0.85).toInt() && rect.height() in 28..(rh * 0.25).toInt()
+                if (onScreen && (text.isNotEmpty() || desc.isNotEmpty() || hint.isNotEmpty() || editable || (clickable && rid.isNotEmpty()) || smallClickableControl)) {
+                    val dedupKey = "\${text.take(24)}|\${desc.take(24)}|\${cx / 12}|\${cy / 12}"
+                    if (seenKeys.add(dedupKey)) {
                         val xNorm = ((cx.toDouble() / rw.coerceAtLeast(1)) * 1000.0).toInt().coerceIn(0, 1000)
                         val yNorm = ((cy.toDouble() / rh.coerceAtLeast(1)) * 1000.0).toInt().coerceIn(0, 1000)
                         val combinedLower = "$text $desc $hint $rid".lowercase()
                         val role = when {
-                            editable && (combinedLower.contains("search") || combinedLower.contains("بحث") || combinedLower.contains("url")) -> "search_box"
+                            editable && (combinedLower.contains("search") || combinedLower.contains("بحث") || combinedLower.contains("url") || combinedLower.contains("omnibox") || combinedLower.contains("عنوان")) -> "search_box"
                             combinedLower.contains("short") || combinedLower.contains("شورت") || combinedLower.contains("reel") || combinedLower.contains("ريل") -> "short_or_reel"
                             combinedLower.contains("http") || combinedLower.contains("www.") || combinedLower.contains(".com") || combinedLower.contains(".org") || combinedLower.contains(".net") -> "link_or_result"
                             (clickable || longClickable) && rect.height() > rh * 0.14 && rect.width() > rw * 0.40 && (text.length > 10 || desc.length > 10) -> "card_or_video"
@@ -2071,7 +2124,10 @@ class NawaAccessibilityService : AccessibilityService() {
                 if (collected.size >= maxNodes) break
             }
         }
-        walk(root)
+        for (w in wins) {
+            walk(w)
+            if (collected.size >= maxNodes) break
+        }
 
         // Sort strictly top-to-bottom (with small row bucket) then left-to-right so #1, #2, #3 match visual reading order!
         collected.sortWith(compareBy({ it.optInt("yNorm", 0) / 18 }, { it.optInt("xNorm", 0) }))
@@ -3215,6 +3271,7 @@ class NawaOverlayService : Service() {
     private val cancelLoop = AtomicBoolean(false)
     @Volatile private var pendingSteerPrompt: String? = null
     @Volatile private var lastObservedPackage: String = ""
+    @Volatile private var lastObservedFingerprint: String = ""
     @Volatile private var lastFrameSourceMode: String = "accessibility_snapshot"
     @Volatile private var lastCapturedScreenSnap: JSONObject? = null
     @Volatile private var liveProjectionPromptedThisSession: Boolean = false
@@ -4450,12 +4507,12 @@ class NawaOverlayService : Service() {
             // Zero Accessibility takeScreenshot rate limits, instant clean 1080p frame annotated with 0..1000 ruler + #N SoM tags!
             if (NawaLiveScreenCapture.isActive()) {
                 val seqBeforeHide = NawaLiveScreenCapture.getLatestFrameSeq()
-                val liveShot = runWithOverlayHidden(120L) {
+                val liveShot = runWithOverlayHidden(180L) {
                     NawaLiveScreenCapture.captureFreshFrameBase64(
                         afterSeq = seqBeforeHide,
                         maxW = 1080,
                         quality = 82,
-                        timeoutMs = 620L,
+                        timeoutMs = 780L,
                         nodesJson = snapNodes,
                         screenW = snapW,
                         screenH = snapH,
@@ -4470,7 +4527,7 @@ class NawaOverlayService : Service() {
             // FALLBACK: AccessibilityService.takeScreenshot() (Android 11+) with 0..1000 ruler + #N SoM tags!
             if (a11y == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
             lastFrameSourceMode = "accessibility_snapshot"
-            var shot = runWithOverlayHidden(320L) {
+            var shot = runWithOverlayHidden(300L) {
                 a11y.captureScreenshotBase64(1080, 82, true, snapNodes, snapW, snapH)
             }
             var retries = 0
@@ -4548,22 +4605,37 @@ class NawaOverlayService : Service() {
                     }
 
                     val a11y = NawaAccessibilityService.instance
-                    var screenSnap = a11y?.captureScreenSnapshotJson()
-                    if (a11y != null && (screenSnap == null || (screenSnap.optJSONArray("nodes")?.length() ?: 0) == 0)) {
-                        try { Thread.sleep(180L) } catch (_: Throwable) {}
-                        screenSnap = a11y.captureScreenSnapshotJson()
+                    // Capture fresh screenSnapshot + screenshot together WITH overlay hidden so the AI ALWAYS sees the exact live page!
+                    var screenSnap: JSONObject? = null
+                    var shotB64: String? = null
+                    val canCaptureLive = NawaLiveScreenCapture.isActive()
+                    runWithOverlayHidden(180L) {
+                        screenSnap = a11y?.captureScreenSnapshotJson()
+                        if (a11y != null && (screenSnap == null || (screenSnap?.optJSONArray("nodes")?.length() ?: 0) == 0)) {
+                            try { Thread.sleep(160L) } catch (_: Throwable) {}
+                            screenSnap = a11y.captureScreenSnapshotJson()
+                        }
+                        val tmpNodes = screenSnap?.optJSONArray("nodes")?.length() ?: 0
+                        val tmpPkg = screenSnap?.optString("appPackage", "").orEmpty()
+                        val wantsShotNow = (a11y != null || canCaptureLive) && (step >= 2 || needsScreenshotForPrompt(activePrompt, tmpNodes, tmpPkg))
+                        if (wantsShotNow) {
+                            shotB64 = captureScreenshotHidingOverlay(a11y, screenSnap)
+                        }
                     }
                     val beforeFingerprint = computeScreenFingerprint(screenSnap)
                     val currentPkg = screenSnap?.optString("appPackage", "").orEmpty()
                     val nodeCount = screenSnap?.optJSONArray("nodes")?.length() ?: 0
                     val appSwitched = currentPkg.isNotEmpty() && lastObservedPackage.isNotEmpty() && currentPkg != lastObservedPackage
+                    val pageChanged = beforeFingerprint.isNotEmpty() && lastObservedFingerprint.isNotEmpty() && beforeFingerprint != lastObservedFingerprint
                     if (currentPkg.isNotEmpty()) {
                         lastObservedPackage = currentPkg
                     }
-                    // Never poison the model with stale history from a DIFFERENT app (e.g. YouTube -> Script Previewer)
-                    // or with prior refusal turns ("لم أتمكن / ما قدرت ألقى")!
+                    if (beforeFingerprint.isNotEmpty()) {
+                        lastObservedFingerprint = beforeFingerprint
+                    }
+                    // Clear stale history whenever app OR page changes (prevents seeing old tabs/screens!)
                     val cleanHistoryForStep = JSONArray()
-                    if (!appSwitched && historyArr.length() > 0) {
+                    if (!appSwitched && !pageChanged && historyArr.length() > 0) {
                         val hStart = (historyArr.length() - 2).coerceAtLeast(0)
                         for (hi in hStart until historyArr.length()) {
                             val hItem = historyArr.optJSONObject(hi) ?: continue
@@ -4576,9 +4648,7 @@ class NawaOverlayService : Service() {
                         }
                     }
                     lastCapturedScreenSnap = screenSnap
-                    val canCaptureLive = NawaLiveScreenCapture.isActive()
                     val wantsShot = (a11y != null || canCaptureLive) && (step >= 2 || needsScreenshotForPrompt(activePrompt, nodeCount, currentPkg))
-                    val shotB64 = if (wantsShot) captureScreenshotHidingOverlay(a11y, screenSnap) else null
                     val beforeVisualHash = if (canCaptureLive) NawaLiveScreenCapture.getLatestVisualHash() else 0L
                     if (shotB64.isNullOrBlank() && wantsShot) {
                         val reason = a11y?.lastScreenshotStatus ?: "no_capture"
@@ -4878,7 +4948,13 @@ class NawaOverlayService : Service() {
                     }
                     val canVisualRetry = step < maxSteps && visualRetriesUsed < 1 && stepExecutedCount == 0 && !cancelLoop.get() &&
                         !anyActionExecutedOverall &&
-                        executedLog.any { it.contains("text node not found") || it.contains("NOT ON CURRENT VISIBLE SCREEN") }
+                        executedLog.any {
+                            it.contains("text node not found") ||
+                            it.contains("NOT ON CURRENT VISIBLE SCREEN") ||
+                            it.contains("search(") ||
+                            it.contains("text(") ||
+                            it.contains("-> failed")
+                        }
                     if (canVisualRetry) {
                         visualRetriesUsed += 1
                     }
@@ -6278,18 +6354,18 @@ object NawaLiveScreenCapture {
         val h = out.height.toFloat()
         val canvas = Canvas(out)
 
-        // 1. Subtle 0..1000 coordinate ruler (edge ticks every 100 + very faint dashed hairlines at 250/500/750)
+        // 1. Ultra-clean 0..1000 coordinate ruler (edge ticks every 100 + faint dashed hairlines at 250/500/750)
         val dashedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(46, 45, 212, 191)
-            strokeWidth = 1.2f
-            pathEffect = DashPathEffect(floatArrayOf(10f, 10f), 0f)
+            color = Color.argb(26, 45, 212, 191)
+            strokeWidth = 1.0f
+            pathEffect = DashPathEffect(floatArrayOf(8f, 12f), 0f)
         }
         val tickBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(175, 15, 23, 42)
+            color = Color.argb(150, 15, 23, 42)
         }
         val tickTxtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(245, 94, 234, 212)
-            textSize = (w * 0.020f).coerceIn(12f, 20f)
+            color = Color.argb(235, 94, 234, 212)
+            textSize = (w * 0.018f).coerceIn(11f, 18f)
             isFakeBoldText = true
             textAlign = Paint.Align.CENTER
         }
@@ -6299,18 +6375,18 @@ object NawaLiveScreenCapture {
             canvas.drawLine(gx, 0f, gx, h, dashedPaint)
             canvas.drawLine(0f, gy, w, gy, dashedPaint)
         }
-        val tw = (w * 0.042f).coerceIn(32f, 46f)
-        val th = (w * 0.022f).coerceIn(16f, 22f)
+        val tw = (w * 0.038f).coerceIn(28f, 40f)
+        val th = (w * 0.020f).coerceIn(14f, 20f)
         for (tv in intArrayOf(100, 200, 300, 400, 500, 600, 700, 800, 900)) {
             val fx = w * (tv / 1000f)
             val fy = h * (tv / 1000f)
             canvas.drawRect(fx - tw / 2f, 0f, fx + tw / 2f, th, tickBgPaint)
-            canvas.drawText(tv.toString(), fx, th - 4f, tickTxtPaint)
+            canvas.drawText(tv.toString(), fx, th - 3f, tickTxtPaint)
             canvas.drawRect(0f, fy - th / 2f, tw, fy + th / 2f, tickBgPaint)
             canvas.drawText(tv.toString(), tw / 2f, fy + th * 0.25f, tickTxtPaint)
         }
 
-        // 2. Set-of-Mark (#N) numbered boxes for interactive nodes (matches screenSnapshot.nodes order!)
+        // 2. Non-obstructing Set-of-Mark (#N) boxes for key interactive controls (matches screenSnapshot.nodes order!)
         if (nodes != null && nodes.length() > 0 && screenWidth > 0 && screenHeight > 0) {
             val sx = w / screenWidth.toFloat()
             val sy = h / screenHeight.toFloat()
@@ -6318,20 +6394,20 @@ object NawaLiveScreenCapture {
             val placedBadges = mutableListOf<RectF>()
             val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.STROKE
-                strokeWidth = (w * 0.0028f).coerceIn(1.8f, 3.2f)
+                strokeWidth = (w * 0.0020f).coerceIn(1.4f, 2.2f)
             }
             val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 style = Paint.Style.FILL
             }
             val badgeTxtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                 color = Color.WHITE
-                textSize = (w * 0.021f).coerceIn(13f, 22f)
+                textSize = (w * 0.017f).coerceIn(11f, 17f)
                 isFakeBoldText = true
                 textAlign = Paint.Align.CENTER
             }
             var drawnCount = 0
             for (i in 0 until nodes.length()) {
-                if (drawnCount >= 36) break
+                if (drawnCount >= 28) break
                 val n = nodes.optJSONObject(i) ?: continue
                 val clickable = n.optBoolean("clickable", false)
                 val editable = n.optBoolean("editable", false)
@@ -6349,33 +6425,35 @@ object NawaLiveScreenCapture {
                 val bottom = (m.groupValues[4].toFloat() * sy).coerceIn(0f, h)
                 val bw = right - left
                 val bh = bottom - top
-                if (bw < 18f || bh < 18f || (bw > w * 0.96f && bh > h * 0.85f)) continue
+                // Skip tiny icons so badges never hide short button text ("OK", "EN", "داكن", search icon)
+                if (bw < 34f || bh < 28f || (bw > w * 0.96f && bh > h * 0.85f)) continue
 
                 val label = order.toString()
-                val padX = (w * 0.008f).coerceIn(6f, 10f)
-                val badgeW = (badgeTxtPaint.measureText(label) + padX * 2f).coerceAtLeast(22f)
-                val badgeH = (badgeTxtPaint.textSize + 7f).coerceAtLeast(18f)
+                val padX = (w * 0.006f).coerceIn(4f, 8f)
+                val badgeW = (badgeTxtPaint.measureText(label) + padX * 2f).coerceAtLeast(18f)
+                val badgeH = (badgeTxtPaint.textSize + 5f).coerceAtLeast(15f)
+                // Prefer placing badge just above the top-left corner so the interior text remains 100% readable
                 val bx = left.coerceIn(0f, (w - badgeW).coerceAtLeast(0f))
-                val by = top.coerceIn(0f, (h - badgeH).coerceAtLeast(0f))
+                val by = if (top - badgeH >= th + 2f) top - badgeH else top.coerceIn(0f, (h - badgeH).coerceAtLeast(0f))
                 val badgeRect = RectF(bx, by, bx + badgeW, by + badgeH)
                 if (placedBadges.any { RectF.intersects(it, badgeRect) }) continue
                 placedBadges.add(badgeRect)
 
                 val strokeCol = when {
-                    editable || role == "search_box" -> Color.argb(230, 245, 158, 11)
-                    role == "card_or_video" -> Color.argb(210, 16, 185, 129)
-                    else -> Color.argb(215, 6, 182, 212)
+                    editable || role == "search_box" -> Color.argb(185, 245, 158, 11)
+                    role == "card_or_video" -> Color.argb(145, 16, 185, 129)
+                    else -> Color.argb(150, 6, 182, 212)
                 }
                 val bgCol = when {
-                    editable || role == "search_box" -> Color.argb(235, 180, 83, 9)
-                    role == "card_or_video" -> Color.argb(230, 4, 120, 87)
-                    else -> Color.argb(230, 14, 116, 144)
+                    editable || role == "search_box" -> Color.argb(205, 180, 83, 9)
+                    role == "card_or_video" -> Color.argb(190, 4, 120, 87)
+                    else -> Color.argb(190, 14, 116, 144)
                 }
                 boxPaint.color = strokeCol
                 badgeBgPaint.color = bgCol
-                canvas.drawRoundRect(RectF(left, top, right, bottom), 6f, 6f, boxPaint)
-                canvas.drawRoundRect(badgeRect, 5f, 5f, badgeBgPaint)
-                canvas.drawText(label, badgeRect.centerX(), badgeRect.bottom - 5f, badgeTxtPaint)
+                canvas.drawRoundRect(RectF(left, top, right, bottom), 5f, 5f, boxPaint)
+                canvas.drawRoundRect(badgeRect, 4f, 4f, badgeBgPaint)
+                canvas.drawText(label, badgeRect.centerX(), badgeRect.bottom - 3.5f, badgeTxtPaint)
                 drawnCount++
             }
         }
