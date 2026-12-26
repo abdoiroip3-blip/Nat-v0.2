@@ -5311,7 +5311,6 @@ export default function App() {
         }}
         onSendCommand={(cmd) => void sendMessage(cmd, undefined, false, undefined, undefined, 'skydive')}
         onStopThinking={() => handleStopGeneration()}
-        onStartLiveScreen={() => handleOpenAndStartLive('screen')}
         isBusy={isLoading || isProactiveThinking}
         latestReply={
           [...messages].reverse().find((m) => m.role === 'model')?.text ?? ''

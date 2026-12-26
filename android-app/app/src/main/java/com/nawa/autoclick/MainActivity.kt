@@ -43,6 +43,7 @@ class MainActivity : AppCompatActivity() {
     private val probeExecutor = Executors.newSingleThreadExecutor()
     private var fileUploadCallback: ValueCallback<Array<Uri>>? = null
     private var skippedOnboarding = false
+    private var isCheckingUpdate = false
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -71,6 +72,9 @@ class MainActivity : AppCompatActivity() {
             settings.domStorageEnabled = true
             settings.mediaPlaybackRequiresUserGesture = false
             settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            if (!settings.userAgentString.orEmpty().contains("NawaAndroidAPK")) {
+                settings.userAgentString = "${settings.userAgentString.orEmpty()} NawaAndroidAPK/1.0".trim()
+            }
             val selfWebView = this
             CookieManager.getInstance().apply {
                 setAcceptCookie(true)
@@ -131,11 +135,20 @@ class MainActivity : AppCompatActivity() {
                 override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                     val uri = request?.url ?: return false
                     val scheme = uri.scheme?.lowercase().orEmpty()
-                    val serverHost = Uri.parse(BridgeConfig.getServerUrl(this@MainActivity)).host
-                    return if (
+                    if (scheme == "nawa") {
+                        return handleNawaDeepLink(uri)
+                    }
+                    val host = uri.host?.lowercase().orEmpty()
+                    val serverHost = Uri.parse(BridgeConfig.getServerUrl(this@MainActivity)).host?.lowercase().orEmpty()
+                    val stayInsideWebView =
                         scheme in listOf("http", "https") &&
-                        (uri.host == serverHost || uri.host == ASSET_HOST)
-                    ) {
+                            (host == serverHost ||
+                                host == ASSET_HOST ||
+                                host.endsWith(".run.app") ||
+                                host == "accounts.google.com" ||
+                                host == "aistudio.google.com" ||
+                                host.endsWith(".googleusercontent.com"))
+                    return if (stayInsideWebView) {
                         false
                     } else {
                         try {
@@ -248,6 +261,66 @@ class MainActivity : AppCompatActivity() {
                     webView.loadUrl(BUNDLED_APP_URL)
                 }
             }
+
+            @android.webkit.JavascriptInterface
+            fun showServerSettings() {
+                runOnUiThread {
+                    if (::serverUrlInput.isInitialized) {
+                        serverUrlInput.setText(BridgeConfig.getServerUrl(this@MainActivity))
+                    }
+                    if (::errorDetailView.isInitialized) {
+                        errorDetailView.text = "الصق رابط تطبيق نواة المنشور لربط النسخة المدمجة بالخادم المباشر."
+                    }
+                    errorOverlay.visibility = View.VISIBLE
+                }
+            }
+
+            @android.webkit.JavascriptInterface
+            fun syncSkydiveContext(json: String) {
+                try {
+                    val obj = org.json.JSONObject(json)
+                    obj.optJSONArray("memoryEntries")?.let {
+                        BridgeConfig.setSkydiveMemoryJson(this@MainActivity, it.toString())
+                    }
+                    obj.optJSONArray("history")?.let {
+                        BridgeConfig.setSkydiveHistoryJson(this@MainActivity, it.toString())
+                    }
+                } catch (_: Throwable) {}
+            }
+
+            @android.webkit.JavascriptInterface
+            fun consumeSkydiveOutbox(): String {
+                return BridgeConfig.consumeSkydiveOutboxJson(this@MainActivity)
+            }
+
+            @android.webkit.JavascriptInterface
+            fun isNawaKeyboardEnabled(): Boolean {
+                return try {
+                    val imm = getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+                    imm.enabledInputMethodList.any { it.packageName == packageName }
+                } catch (_: Throwable) {
+                    false
+                }
+            }
+
+            @android.webkit.JavascriptInterface
+            fun openKeyboardSettings() {
+                runOnUiThread {
+                    try {
+                        startActivity(Intent(Settings.ACTION_INPUT_METHOD_SETTINGS))
+                    } catch (_: Throwable) {}
+                }
+            }
+
+            @android.webkit.JavascriptInterface
+            fun showKeyboardPicker() {
+                runOnUiThread {
+                    try {
+                        val imm = getSystemService(android.content.Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
+                        imm.showInputMethodPicker()
+                    } catch (_: Throwable) {}
+                }
+            }
         }, "NawaAndroid")
         root.addView(webView)
 
@@ -261,35 +334,155 @@ class MainActivity : AppCompatActivity() {
 
         launchNawaWithAutoFallback()
         refreshOverlayVisibility()
+        handleNawaDeepLink(intent?.data)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleNawaDeepLink(intent.data)
+    }
+
+    private fun startNativeOverlayService(): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this@MainActivity)) {
+            val permIntent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:${packageName}")
+            )
+            startActivity(permIntent)
+            return false
+        }
+        runOnUiThread {
+            val svc = Intent(this@MainActivity, NawaOverlayService::class.java)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                try {
+                    startForegroundService(svc)
+                } catch (_: Throwable) {
+                    try {
+                        startService(svc)
+                    } catch (_: Throwable) {}
+                }
+            } else {
+                startService(svc)
+            }
+            moveTaskToBack(true)
+        }
+        return true
+    }
+
+    private fun handleNawaDeepLink(uri: Uri?): Boolean {
+        if (uri == null || uri.scheme?.lowercase() != "nawa") return false
+        val host = uri.host?.lowercase().orEmpty()
+        val path = uri.path?.lowercase().orEmpty()
+        return when {
+            host == "skydive" && (path.isEmpty() || path == "/" || path.startsWith("/start")) -> {
+                startNativeOverlayService()
+                true
+            }
+            host == "skydive" && path.startsWith("/stop") -> {
+                runOnUiThread { stopService(Intent(this@MainActivity, NawaOverlayService::class.java)) }
+                true
+            }
+            host == "skydive" && path.startsWith("/permission") -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    runOnUiThread {
+                        startActivity(
+                            Intent(
+                                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                Uri.parse("package:${packageName}")
+                            )
+                        )
+                    }
+                }
+                true
+            }
+            host == "server-settings" -> {
+                runOnUiThread {
+                    if (::serverUrlInput.isInitialized) {
+                        serverUrlInput.setText(BridgeConfig.getServerUrl(this@MainActivity))
+                    }
+                    if (::errorDetailView.isInitialized) {
+                        errorDetailView.text = "الصق رابط تطبيق نواة المنشور لربط النسخة المدمجة بالخادم المباشر."
+                    }
+                    errorOverlay.visibility = View.VISIBLE
+                }
+                true
+            }
+            else -> false
+        }
     }
 
     private fun launchNawaWithAutoFallback() {
         val serverUrl = BridgeConfig.getServerUrl(this)
         probeExecutor.execute {
-            val isLive = probeServerUrl(serverUrl)
+            val info = fetchServerInfo(serverUrl)
+            val isLive = info != null
+            val remoteBuildId = info?.optString("serverBuildId", "").orEmpty()
+            val prevBuildId = BridgeConfig.getLastBuildId(this)
+            val hasNewBuild = remoteBuildId.isNotEmpty() && remoteBuildId != prevBuildId
+            if (remoteBuildId.isNotEmpty()) {
+                BridgeConfig.setLastBuildId(this, remoteBuildId)
+            }
             runOnUiThread {
                 if (!isFinishing && !isDestroyed) {
+                    if (hasNewBuild) {
+                        // Clear only HTTP cache — keeps localStorage, IndexedDB, memory & conversations completely intact!
+                        try { webView.clearCache(true) } catch (_: Throwable) {}
+                    }
                     webView.loadUrl(if (isLive) serverUrl else BUNDLED_APP_URL)
                 }
             }
         }
     }
 
-    private fun probeServerUrl(baseUrl: String): Boolean {
+    private fun checkForLiveServerUpdate() {
+        if (isCheckingUpdate) return
+        val serverUrl = BridgeConfig.getServerUrl(this)
+        isCheckingUpdate = true
+        probeExecutor.execute {
+            try {
+                val info = fetchServerInfo(serverUrl) ?: return@execute
+                val remoteBuildId = info.optString("serverBuildId", "").trim()
+                val prevBuildId = BridgeConfig.getLastBuildId(this).trim()
+                if (remoteBuildId.isNotEmpty() && prevBuildId.isNotEmpty() && remoteBuildId != prevBuildId) {
+                    BridgeConfig.setLastBuildId(this, remoteBuildId)
+                    runOnUiThread {
+                        if (!isFinishing && !isDestroyed && ::webView.isInitialized) {
+                            try { webView.clearCache(true) } catch (_: Throwable) {}
+                            webView.loadUrl(serverUrl)
+                        }
+                    }
+                } else if (remoteBuildId.isNotEmpty() && prevBuildId.isEmpty()) {
+                    BridgeConfig.setLastBuildId(this, remoteBuildId)
+                }
+            } finally {
+                isCheckingUpdate = false
+            }
+        }
+    }
+
+    private fun fetchServerInfo(baseUrl: String): org.json.JSONObject? {
         return try {
             val conn = (URL("${baseUrl.trimEnd('/')}/api/android-app/info").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
-                connectTimeout = 2500
-                readTimeout = 2500
+                connectTimeout = 5000
+                readTimeout = 5000
+                useCaches = false
+                setRequestProperty("Cache-Control", "no-cache")
                 instanceFollowRedirects = false
             }
             try {
-                conn.responseCode in 200..299
+                if (conn.responseCode in 200..299) {
+                    val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                    org.json.JSONObject(body)
+                } else {
+                    null
+                }
             } finally {
                 conn.disconnect()
             }
         } catch (_: Throwable) {
-            false
+            null
         }
     }
 
@@ -301,6 +494,14 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         refreshOverlayVisibility()
+        checkForLiveServerUpdate()
+        if (::webView.isInitialized) {
+            webView.postDelayed({
+                try {
+                    webView.evaluateJavascript("window.dispatchEvent(new Event('nawa-skydive-sync'));", null)
+                } catch (_: Throwable) {}
+            }, 250L)
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -386,6 +587,17 @@ class MainActivity : AppCompatActivity() {
                     } else {
                         errorDetailView.text = "الرجاء إدخال رابط صحيح يبدأ بـ https://"
                     }
+                }
+            })
+
+            addView(Button(this@MainActivity).apply {
+                text = "استخدام الخادم التلقائي الدائم"
+                setOnClickListener {
+                    val autoUrl = BridgeConfig.resetServerUrlToDefault(this@MainActivity)
+                    serverUrlInput.setText(autoUrl)
+                    errorOverlay.visibility = View.GONE
+                    try { webView.clearCache(true) } catch (_: Throwable) {}
+                    webView.loadUrl(autoUrl)
                 }
             })
 

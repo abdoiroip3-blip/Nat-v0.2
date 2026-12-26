@@ -7,4 +7,5 @@
     <string name="enable_accessibility_body">لتتمكن نواة من تحديث أو تثبيت أو إلغاء تثبيت التطبيقات والتحكم بالتطبيقات والألعاب الخارجية بنفسها، فعّل خيار «نواة — تحكم ذاتي» مرة واحدة فقط في إعدادات تسهيل الاستخدام.</string>
     <string name="open_accessibility_settings">فتح الإعدادات لتفعيلها</string>
     <string name="continue_to_nawa">المتابعة إلى نواة الآن</string>
+    <string name="ime_service_label">لوحة مفاتيح نواة</string>
 </resources>
