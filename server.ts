@@ -7165,7 +7165,16 @@ async function createApp() {
         targetDesc: string,
         userReq: string,
         minConfidence = 0.28
-      ): Promise<{ found: boolean; xNorm?: number; yNorm?: number; matchedLabel?: string; confidence?: number }> => {
+      ): Promise<{
+        found: boolean;
+        xNorm?: number;
+        yNorm?: number;
+        boxW?: number;
+        boxH?: number;
+        needsZoomRefine?: boolean;
+        matchedLabel?: string;
+        confidence?: number;
+      }> => {
         if (!validLiveFrame || reqAbortController.signal.aborted) {
           return { found: false };
         }
@@ -7232,6 +7241,8 @@ async function createApp() {
           if (!parsed || parsed.found !== true) return { found: false as const };
           let xn = Number(parsed.xNorm);
           let yn = Number(parsed.yNorm);
+          let boxW = 0;
+          let boxH = 0;
           const box = Array.isArray(parsed.box_2d) && parsed.box_2d.length === 4 ? parsed.box_2d.map(Number) : null;
           if (box && box.every((v) => Number.isFinite(v))) {
             let [ymin, xmin, ymax, xmax] = box;
@@ -7242,6 +7253,8 @@ async function createApp() {
             if (xmax > xmin && ymax > ymin) {
               xn = (xmin + xmax) / 2;
               yn = (ymin + ymax) / 2;
+              boxW = xmax - xmin;
+              boxH = ymax - ymin;
             }
           }
           const conf = Number(parsed.confidence ?? 0.72);
@@ -7251,10 +7264,14 @@ async function createApp() {
           if (xn < 4 || xn > 996 || yn < 4 || yn > 996 || conf < minConfidence) {
             return { found: false as const };
           }
+          const needsZoomRefine = boxW <= 0 || boxH <= 0 || boxW < 210 || boxH < 115;
           return {
             found: true as const,
             xNorm: Math.round(xn),
             yNorm: Math.round(yn),
+            boxW: Math.round(boxW),
+            boxH: Math.round(boxH),
+            needsZoomRefine,
             confidence: conf,
             matchedLabel: typeof parsed.matchedLabel === 'string' ? parsed.matchedLabel.trim().slice(0, 48) : targetDesc,
           };
@@ -7370,10 +7387,57 @@ async function createApp() {
           if (actType === 'tap_text') {
             act.action = 'tap';
           }
+          act.needsZoomRefine = false;
+          act.groundSource = 'element_id';
         }
       }
 
-      if (skydiveOverlay && validLiveFrame && !reqAbortController.signal.aborted) {
+      const numericSkydiveStep = Math.max(1, Math.floor(Number(skydiveStep) || 1));
+      const numericSkydiveMax = Math.max(1, Math.floor(Number(skydiveMaxSteps) || 1));
+      const prevActionLogStrings = Array.isArray(skydivePreviousActions)
+        ? skydivePreviousActions.filter((entry): entry is string => typeof entry === 'string')
+        : [];
+      const hasMultiStepConnector =
+        /(?:\s(?:ثم|بعدين|بعدها|وبعدين|وبعدها)\s|\sو(?:اضغط|اضغطي|اكتب|اكتبي|ابحث|ابحثي|دوس|دوسي|شغل|شغلي|افتح|افتحي|مرر|مرري|اسحب|اسحبي|انزل|انزلي|اطلع|اطلعي|اختار|اختاري|ادخل|ادخلي|ارسل|ارسلي)|\b(?:then|and then|and tap|and click|and type|and search|and press|and open)\b)/i.test(
+          effectivePrompt
+        );
+      const isSearchGoal =
+        /(?:ابحث|ابحثي|دور|دوري|فتش|فتشي|\bsearch\b)/i.test(normalizedPrompt) &&
+        !/(?:اضغط|اضغطي|افتح|افتحي|دوس|دوسي|انقر|انقري|اكبس|اكبسي)\s+(?:على\s+|علي\s+)?(?:زر\s+|ايقونه\s+|أيقونة\s+|علامه\s+|علامة\s+)?(?:ال)?بحث/.test(
+          normalizedPrompt
+        );
+      const hasPendingSearchSubmit = prevActionLogStrings.some((s) => s.includes('BUT search/enter'));
+      const prevSucceededActionKeys = new Set<string>();
+      let prevAlreadySucceededTerminal = false;
+      for (const entry of prevActionLogStrings) {
+        if (!entry.includes('-> ok') || entry.includes('BUT search/enter')) {
+          continue;
+        }
+        const m = entry.match(/step\s+\d+:\s*([a-z_]+)\(([^)]*)\)\s*->\s*ok/i);
+        if (m) {
+          const actLower = m[1].trim().toLowerCase();
+          if (['status', 'read_screen', 'screenshot', 'wait'].includes(actLower)) continue;
+          prevSucceededActionKeys.add(`${actLower}|${m[2].trim().toLowerCase()}`);
+          if (isSearchGoal) {
+            if (['search', 'submit', 'search_key', 'text'].includes(actLower)) {
+              prevAlreadySucceededTerminal = true;
+            }
+          } else {
+            prevAlreadySucceededTerminal = true;
+          }
+        } else if (!isSearchGoal) {
+          prevAlreadySucceededTerminal = true;
+        }
+      }
+      // Hard stop gate: if a non-chained request ALREADY succeeded in an earlier step,
+      // clear any extra proposed actions immediately and NEVER invent more taps!
+      if (skydiveOverlay && !hasMultiStepConnector && !hasPendingSearchSubmit && prevAlreadySucceededTerminal) {
+        deviceActions.splice(0, deviceActions.length);
+        finalJoinedReply = buildStopReasonSummaryAr('single_shot_completed');
+        finalReplies = [finalJoinedReply];
+      }
+
+      if (skydiveOverlay && (hasMultiStepConnector || !prevAlreadySucceededTerminal) && validLiveFrame && !reqAbortController.signal.aborted) {
         const isVisualDescriptionTarget =
           /(?:فيديو|مقطع|شورت|سورتش|ريل|صوره|صورة|اللي\s+فيه|فيه\s+|مكتوب|كاتب|نظار|رجال|شخص|احمر|أحمر|اخضر|أخضر|ازرق|أزرق|اصفر|أصفر|اسود|أسود|ابيض|أبيض|برتقالي|داكن|فاتح|مظهر|ليلي|نهاري|اول\s+واحد|ثاني|ثالث|رابع|اليمين|اليسار|الاعلى|الأعلى|الاسفل|الأسفل)/.test(
             normalizedPrompt
@@ -7407,17 +7471,24 @@ async function createApp() {
               if (g.found && g.xNorm !== undefined && g.yNorm !== undefined) {
                 act.xNorm = g.xNorm;
                 act.yNorm = g.yNorm;
+                act.needsZoomRefine = g.needsZoomRefine ?? true;
+                act.groundSource = 'vision';
+                if (g.boxW && g.boxW > 0) act.boxW = g.boxW;
+                if (g.boxH && g.boxH > 0) act.boxH = g.boxH;
                 if (!act.text && g.matchedLabel) act.text = g.matchedLabel;
                 if (actType === 'tap_text' && !existsInTree) {
                   act.action = 'tap';
                 }
               }
+            } else if (hasUsableCoords(act) && Number(act.elementId || 0) <= 0 && act.needsZoomRefine !== false) {
+              act.needsZoomRefine = true;
+              act.groundSource = 'vision';
             }
           }
         }
 
         // Rescue false "not found" refusals (including "ما قدرت ألقى زر داكن/فاتح" / video misses),
-        // blocked off-app hallucinations, and missed tap/search requests!
+        // ONLY when NO mutating action has succeeded yet — NEVER invent a random click after success!
         const looksLikeTapRequest = /(?:اضغط|اضغطي|دوس|دوسي|انقر|انقري|اكبس|اكبسي|كليك|اختار|اختاري|فعل|فعلي|بدل|بدلي|حول|حولي|داكن|فاتح|مظهر|ليلي|نهاري|شغل|شغلي|افتح|افتحي|طق|طقي|فيديو|مقطع|شورت|سورتش|ريل|زر|\btap\b|\bclick\b|\bpress\b|\bplay\b)/i.test(
           normalizedPrompt
         );
@@ -7425,7 +7496,14 @@ async function createApp() {
           finalJoinedReply
         );
         const isPureQuestion = /^[؟?]|\b(?:ما هو|ما هي|وش هو|وش هي|ليش|لماذا|كيف|اشرح)\b/i.test(normalizedPrompt) && !looksLikeTapRequest;
-        if (deviceActions.length === 0 && !isPureQuestion && (looksLikeTapRequest || looksLikeNotFoundReply || skydiveBlockedLeavingAction)) {
+        const allPrevFailed = prevActionLogStrings.length === 0 || prevActionLogStrings.every((s) => !s.includes('-> ok'));
+        if (
+          deviceActions.length === 0 &&
+          !isPureQuestion &&
+          !hasPendingSearchSubmit &&
+          allPrevFailed &&
+          (looksLikeTapRequest || looksLikeNotFoundReply || skydiveBlockedLeavingAction)
+        ) {
           const g = await groundTargetOnLiveFrame(effectivePrompt, effectivePrompt, 0.24);
           if (g.found && g.xNorm !== undefined && g.yNorm !== undefined) {
             const label = g.matchedLabel || 'العنصر المطلوب';
@@ -7434,6 +7512,10 @@ async function createApp() {
               xNorm: g.xNorm,
               yNorm: g.yNorm,
               text: label,
+              needsZoomRefine: g.needsZoomRefine ?? true,
+              groundSource: 'vision',
+              ...(g.boxW && g.boxW > 0 ? { boxW: g.boxW } : {}),
+              ...(g.boxH && g.boxH > 0 ? { boxH: g.boxH } : {}),
             });
             finalJoinedReply = `أضغط الآن على «${label}».`;
             finalReplies = [finalJoinedReply];
@@ -7457,21 +7539,6 @@ async function createApp() {
         finalReplies = [finalJoinedReply];
       }
 
-      const numericSkydiveStep = Math.max(1, Math.floor(Number(skydiveStep) || 1));
-      const numericSkydiveMax = Math.max(1, Math.floor(Number(skydiveMaxSteps) || 1));
-      const prevActionLogStrings = Array.isArray(skydivePreviousActions)
-        ? skydivePreviousActions.filter((entry): entry is string => typeof entry === 'string')
-        : [];
-      const prevSucceededActionKeys = new Set<string>();
-      for (const entry of prevActionLogStrings) {
-        if (!entry.includes('-> ok') || entry.includes('BUT search/enter') || entry.includes('screenChanged=false')) {
-          continue;
-        }
-        const m = entry.match(/step\s+\d+:\s*([a-z_]+)\(([^)]*)\)\s*->\s*ok/i);
-        if (m) {
-          prevSucceededActionKeys.add(`${m[1].trim().toLowerCase()}|${m[2].trim().toLowerCase()}`);
-        }
-      }
       const prevFailureEntries = prevActionLogStrings.filter((entry) =>
         /(?:->\s*failed|text node not found|NOT ON CURRENT VISIBLE SCREEN)/i.test(entry)
       );
@@ -7497,17 +7564,31 @@ async function createApp() {
           deviceActions.splice(0, deviceActions.length, ...filteredActions);
         }
       }
+      // On single-step requests, NEVER let the model bundle extra unrequested taps/scrolls/keys after the first action!
+      if (skydiveOverlay && !hasMultiStepConnector && deviceActions.length > 1) {
+        const firstMutIdx = deviceActions.findIndex(
+          (a) => !['status', 'read_screen', 'screenshot', 'wait'].includes(String(a.action || '').toLowerCase())
+        );
+        if (firstMutIdx >= 0) {
+          const firstAct = deviceActions[firstMutIdx];
+          const firstName = String(firstAct.action || '').toLowerCase();
+          const secondAct = deviceActions[firstMutIdx + 1];
+          const secondName = secondAct ? String(secondAct.action || '').toLowerCase() : '';
+          const keepSearchPair = firstName === 'search' && (secondName === 'submit' || secondName === 'search_key');
+          const trimmed = keepSearchPair ? [firstAct, secondAct] : [firstAct];
+          deviceActions.splice(0, deviceActions.length, ...trimmed);
+        }
+      }
       const launchedAppOnFirstStep =
         numericSkydiveStep === 1 &&
         deviceActions.some((a) =>
           ['launch', 'launch_app', 'open_browser', 'open_url'].includes(String(a.action || '').toLowerCase())
         );
-      const hasMultiStepConnector =
-        /(?:\s(?:ثم|بعدين|بعدها|وبعدين|وبعدها)\s|\sو(?:اضغط|اضغطي|اكتب|اكتبي|ابحث|ابحثي|دوس|دوسي|شغل|شغلي|مرر|مرري|اسحب|اسحبي|اختار|اختاري|ادخل|ادخلي|ارسل|ارسلي)|\b(?:then|and then|and tap|and click|and type|and search|and press)\b)/i.test(
-          effectivePrompt
-        );
       const performedTerminalSingleAction = deviceActions.some((a) => {
         const act = String(a.action || '').toLowerCase();
+        if (isSearchGoal) {
+          return ['search', 'submit', 'search_key'].includes(act);
+        }
         return [
           'launch',
           'launch_app',
@@ -7524,17 +7605,20 @@ async function createApp() {
           'double_tap',
           'long_press',
           'text',
+          'scroll_down',
+          'scroll_up',
+          'scroll_left',
+          'scroll_right',
+          'key',
         ].includes(act);
       });
-      const prevAlreadySucceededNonSearchSubmit = prevActionLogStrings.some(
-        (s) => s.includes('-> ok') && !s.includes('BUT search/enter') && !s.includes('screenChanged=false')
-      );
       const isGoalSingleStep = isSingleStepAndroidGoal(effectivePrompt);
       // Hard stop gate: once a single-step request has executed its target action (now or previously),
       // STOP immediately so Nawa can NEVER keep clicking random buttons or ruin what she just did!
       const isSingleStepActionDone =
-        (performedTerminalSingleAction || prevAlreadySucceededNonSearchSubmit) &&
+        (performedTerminalSingleAction || prevAlreadySucceededTerminal) &&
         !hasMultiStepConnector &&
+        !hasPendingSearchSubmit &&
         (isGoalSingleStep || !/(?:مجلد|فولدر|folder)/i.test(effectivePrompt));
       const stoppedDueToRepeatedFailures = prevTwoConsecutiveFailures && prevFailureEntries.length >= 2;
       if (skydiveOverlay && stoppedDueToRepeatedFailures) {
@@ -7628,6 +7712,132 @@ async function createApp() {
           void ai.files.delete({ name: fileName }).catch(() => {});
         }
       }
+    }
+  });
+
+  app.post('/api/skydive/refine-tap', async (req: Request, res: Response) => {
+    const abortController = new AbortController();
+    const onClose = () => {
+      if (!res.writableEnded) abortController.abort();
+    };
+    res.on('close', onClose);
+    try {
+      const {
+        cropBase64 = '',
+        mimeType = 'image/jpeg',
+        targetLabel = '',
+        userPrompt = '',
+      } = req.body as {
+        cropBase64?: string;
+        mimeType?: string;
+        targetLabel?: string;
+        userPrompt?: string;
+      };
+      const cleaned = String(cropBase64 || '').replace(/^data:[^;]+;base64,/, '').trim();
+      if (!cleaned || cleaned.length < 200 || cleaned.length > 3_800_000) {
+        res.status(400).json({ found: false, error: 'invalid_crop' });
+        return;
+      }
+      const safeMime = /^image\/(jpeg|jpg|png|webp)$/i.test(String(mimeType || '')) ? String(mimeType).replace('image/jpg', 'image/jpeg') : 'image/jpeg';
+      const safeTarget = String(targetLabel || '').trim().slice(0, 120);
+      const safePrompt = String(userPrompt || '').trim().slice(0, 260);
+      const ai = getGeminiClient();
+      const refinePrompt = [
+        'You are a sub-pixel precision UI tap refiner for Android.',
+        'This image is a MAGNIFIED ZOOMED CROP (2.4x–3.2x zoom) around a candidate button, icon, toggle, or text link.',
+        'There is a fine teal 0..1000 coordinate ruler along the TOP edge (X) and LEFT edge (Y), plus faint dashed guide hairlines at 250 / 500 / 750.',
+        'COMPLETELY IGNORE the ruler ticks, ruler numbers, and dashed guide hairlines — they are measurement aids only.',
+        `User request: "${safePrompt || safeTarget}"`,
+        safeTarget ? `Target label/hint: "${safeTarget}"` : '',
+        'Task: Locate the exact SMALL button, icon, glyph, toggle, close "×", menu "⋮", gear, language chip, or text inside THIS magnified crop.',
+        'Return tight bounding box "box_2d": [ymin, xmin, ymax, xmax] in 0..1000 relative to THIS magnified crop image, and its EXACT dead center "xNorm", "yNorm" in 0..1000.',
+        'Double-check your center against the teal TOP ruler (X) and LEFT ruler (Y) so the tap hits dead-center on the actual visual icon/text pixels (NOT empty margin beside it).',
+        'If the requested target is genuinely NOT visible inside this zoomed crop, return {"found": false}.',
+        'Output ONLY strict JSON: {"found": boolean, "box_2d": [ymin, xmin, ymax, xmax], "xNorm": number, "yNorm": number, "confidence": number, "matchedLabel": string}',
+      ]
+        .filter(Boolean)
+        .join('\n');
+
+      const runRefine = (modelName: string) =>
+        ai.models.generateContent({
+          model: modelName,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                { inlineData: { data: cleaned, mimeType: safeMime } },
+                { text: refinePrompt },
+              ],
+            },
+          ],
+          config: {
+            responseMimeType: 'application/json',
+            temperature: 0.0,
+            mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH,
+          },
+        });
+
+      const parseRefine = (rawText: string) => {
+        const parsed = safeParseGeminiJson<Record<string, unknown>>(rawText, {});
+        if (!parsed || parsed.found !== true) return { found: false as const };
+        let xn = Number(parsed.xNorm);
+        let yn = Number(parsed.yNorm);
+        let boxW = 0;
+        let boxH = 0;
+        const box = Array.isArray(parsed.box_2d) && parsed.box_2d.length === 4 ? parsed.box_2d.map(Number) : null;
+        if (box && box.every((v) => Number.isFinite(v))) {
+          let [ymin, xmin, ymax, xmax] = box;
+          const maxVal = Math.max(ymin, xmin, ymax, xmax);
+          if (maxVal > 0 && maxVal <= 1) {
+            ymin *= 1000; xmin *= 1000; ymax *= 1000; xmax *= 1000;
+          }
+          if (xmax > xmin && ymax > ymin) {
+            xn = (xmin + xmax) / 2;
+            yn = (ymin + ymax) / 2;
+            boxW = xmax - xmin;
+            boxH = ymax - ymin;
+          }
+        }
+        const conf = Number(parsed.confidence ?? 0.7);
+        if (!Number.isFinite(xn) || !Number.isFinite(yn)) return { found: false as const };
+        if (xn > 0 && xn <= 1) xn *= 1000;
+        if (yn > 0 && yn <= 1) yn *= 1000;
+        if (xn < 3 || xn > 997 || yn < 3 || yn > 997 || conf < 0.28) return { found: false as const };
+        return {
+          found: true as const,
+          xNorm: Math.round(xn),
+          yNorm: Math.round(yn),
+          boxW: Math.round(boxW),
+          boxH: Math.round(boxH),
+          confidence: conf,
+          matchedLabel: typeof parsed.matchedLabel === 'string' ? parsed.matchedLabel.trim().slice(0, 48) : safeTarget,
+        };
+      };
+
+      try {
+        const firstResp = await withAttemptTimeout(runRefine(FAST_RELIABLE_MODEL), 8_000, abortController.signal);
+        const firstParsed = parseRefine(firstResp.text || '');
+        if (firstParsed.found) {
+          res.json(firstParsed);
+          return;
+        }
+      } catch (err) {
+        if (isRequestAbortedError(err) || abortController.signal.aborted) {
+          if (!res.writableEnded) res.status(499).end();
+          return;
+        }
+      }
+
+      const secondResp = await withAttemptTimeout(runRefine(SECONDARY_MODEL), 8_500, abortController.signal);
+      res.json(parseRefine(secondResp.text || ''));
+    } catch (error) {
+      if (isRequestAbortedError(error) || abortController.signal.aborted) {
+        if (!res.writableEnded) res.status(499).end();
+        return;
+      }
+      res.json({ found: false });
+    } finally {
+      res.off('close', onClose);
     }
   });
 

@@ -478,10 +478,79 @@ class NawaAccessibilityService : AccessibilityService() {
         return bestNode
     }
 
+    private fun snapToSmallClickableCenter(x: Float, y: Float, maxRadiusPx: Float = 38f): Pair<Float, Float> {
+        val (rw, rh) = getRealScreenSize()
+        val roots = getTargetAppWindows()
+        if (roots.isEmpty()) return Pair(x, y)
+        val rect = Rect()
+        val xi = x.toInt()
+        val yi = y.toInt()
+        val maxRadSq = maxRadiusPx * maxRadiusPx
+        var insideBestArea = Int.MAX_VALUE
+        var insideBest: Pair<Float, Float>? = null
+        var nearBestDistSq = Float.MAX_VALUE
+        var nearBestArea = Int.MAX_VALUE
+        var nearBest: Pair<Float, Float>? = null
+        var visited = 0
+
+        fun walk(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 28 || visited > 550) return
+            visited++
+            if (!node.isVisibleToUser) return
+            node.getBoundsInScreen(rect)
+            val nw = rect.width()
+            val nh = rect.height()
+            if (nw <= 0 || nh <= 0 || rect.right <= 0 || rect.bottom <= 0 || rect.left >= rw || rect.top >= rh) {
+                return
+            }
+            val isClickableSmall = (node.isClickable || node.isLongClickable) &&
+                nw in 16..155 && nh in 16..125 &&
+                node.className?.toString()?.contains("WebView", ignoreCase = true) != true
+            if (isClickableSmall) {
+                val area = nw * nh
+                if (rect.contains(xi, yi)) {
+                    if (area < insideBestArea) {
+                        insideBestArea = area
+                        insideBest = Pair(rect.exactCenterX(), rect.exactCenterY())
+                    }
+                } else {
+                    val dx = when {
+                        x < rect.left -> rect.left - x
+                        x > rect.right -> x - rect.right
+                        else -> 0f
+                    }
+                    val dy = when {
+                        y < rect.top -> rect.top - y
+                        y > rect.bottom -> y - rect.bottom
+                        else -> 0f
+                    }
+                    val distSq = dx * dx + dy * dy
+                    if (distSq <= maxRadSq && (distSq < nearBestDistSq - 4f || (kotlin.math.abs(distSq - nearBestDistSq) <= 4f && area < nearBestArea))) {
+                        nearBestDistSq = distSq
+                        nearBestArea = area
+                        nearBest = Pair(rect.exactCenterX(), rect.exactCenterY())
+                    }
+                }
+            }
+            val count = node.childCount
+            for (i in 0 until count) {
+                walk(node.getChild(i), depth + 1)
+            }
+        }
+
+        for (root in roots) {
+            walk(root, 0)
+        }
+        return (insideBest ?: nearBest) ?: Pair(x, y)
+    }
+
     fun performTapNow(x: Float, y: Float, label: String = "ضغط"): Boolean {
         val (rw, rh) = getRealScreenSize()
-        val sx = x.coerceIn(6f, (rw - 6).toFloat())
-        val sy = y.coerceIn(6f, (rh - 6).toFloat())
+        val rawX = x.coerceIn(6f, (rw - 6).toFloat())
+        val rawY = y.coerceIn(6f, (rh - 6).toFloat())
+        val snapped = snapToSmallClickableCenter(rawX, rawY)
+        val sx = snapped.first.coerceIn(6f, (rw - 6).toFloat())
+        val sy = snapped.second.coerceIn(6f, (rh - 6).toFloat())
         if (performTap(sx, sy, 65L, label)) {
             return true
         }
@@ -495,8 +564,11 @@ class NawaAccessibilityService : AccessibilityService() {
 
     fun performLongPressNow(x: Float, y: Float, durationMs: Long = 780L, label: String = "ضغط مطوّل"): Boolean {
         val (rw, rh) = getRealScreenSize()
-        val sx = x.coerceIn(6f, (rw - 6).toFloat())
-        val sy = y.coerceIn(6f, (rh - 6).toFloat())
+        val rawX = x.coerceIn(6f, (rw - 6).toFloat())
+        val rawY = y.coerceIn(6f, (rh - 6).toFloat())
+        val snapped = snapToSmallClickableCenter(rawX, rawY)
+        val sx = snapped.first.coerceIn(6f, (rw - 6).toFloat())
+        val sy = snapped.second.coerceIn(6f, (rh - 6).toFloat())
         val holdMs = durationMs.coerceIn(600L, 3500L)
         val displayLabel = if (label.isNotBlank() && label != "ضغط مطوّل") "ضغط مطوّل: ${label.take(20)}" else "ضغط مطوّل..."
         NawaVisualCursor.showLongPress(this, sx, sy, displayLabel, holdMs)
@@ -1759,6 +1831,9 @@ class NawaAccessibilityService : AccessibilityService() {
                                     val nh = (soft.height * (maxW.toFloat() / soft.width)).toInt().coerceAtLeast(1)
                                     Bitmap.createScaledBitmap(soft, maxW, nh, true)
                                 } else soft
+                                if (drawRuler) {
+                                    NawaLiveScreenCapture.saveCleanFrameForZoom(resized)
+                                }
                                 val calibrated = if (drawRuler) {
                                     NawaLiveScreenCapture.annotateBitmapForVision(resized, nodesJson, screenW, screenH)
                                 } else resized

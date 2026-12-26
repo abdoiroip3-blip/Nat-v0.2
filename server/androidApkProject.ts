@@ -955,10 +955,79 @@ class NawaAccessibilityService : AccessibilityService() {
         return bestNode
     }
 
+    private fun snapToSmallClickableCenter(x: Float, y: Float, maxRadiusPx: Float = 38f): Pair<Float, Float> {
+        val (rw, rh) = getRealScreenSize()
+        val roots = getTargetAppWindows()
+        if (roots.isEmpty()) return Pair(x, y)
+        val rect = Rect()
+        val xi = x.toInt()
+        val yi = y.toInt()
+        val maxRadSq = maxRadiusPx * maxRadiusPx
+        var insideBestArea = Int.MAX_VALUE
+        var insideBest: Pair<Float, Float>? = null
+        var nearBestDistSq = Float.MAX_VALUE
+        var nearBestArea = Int.MAX_VALUE
+        var nearBest: Pair<Float, Float>? = null
+        var visited = 0
+
+        fun walk(node: AccessibilityNodeInfo?, depth: Int) {
+            if (node == null || depth > 28 || visited > 550) return
+            visited++
+            if (!node.isVisibleToUser) return
+            node.getBoundsInScreen(rect)
+            val nw = rect.width()
+            val nh = rect.height()
+            if (nw <= 0 || nh <= 0 || rect.right <= 0 || rect.bottom <= 0 || rect.left >= rw || rect.top >= rh) {
+                return
+            }
+            val isClickableSmall = (node.isClickable || node.isLongClickable) &&
+                nw in 16..155 && nh in 16..125 &&
+                node.className?.toString()?.contains("WebView", ignoreCase = true) != true
+            if (isClickableSmall) {
+                val area = nw * nh
+                if (rect.contains(xi, yi)) {
+                    if (area < insideBestArea) {
+                        insideBestArea = area
+                        insideBest = Pair(rect.exactCenterX(), rect.exactCenterY())
+                    }
+                } else {
+                    val dx = when {
+                        x < rect.left -> rect.left - x
+                        x > rect.right -> x - rect.right
+                        else -> 0f
+                    }
+                    val dy = when {
+                        y < rect.top -> rect.top - y
+                        y > rect.bottom -> y - rect.bottom
+                        else -> 0f
+                    }
+                    val distSq = dx * dx + dy * dy
+                    if (distSq <= maxRadSq && (distSq < nearBestDistSq - 4f || (kotlin.math.abs(distSq - nearBestDistSq) <= 4f && area < nearBestArea))) {
+                        nearBestDistSq = distSq
+                        nearBestArea = area
+                        nearBest = Pair(rect.exactCenterX(), rect.exactCenterY())
+                    }
+                }
+            }
+            val count = node.childCount
+            for (i in 0 until count) {
+                walk(node.getChild(i), depth + 1)
+            }
+        }
+
+        for (root in roots) {
+            walk(root, 0)
+        }
+        return (insideBest ?: nearBest) ?: Pair(x, y)
+    }
+
     fun performTapNow(x: Float, y: Float, label: String = "ضغط"): Boolean {
         val (rw, rh) = getRealScreenSize()
-        val sx = x.coerceIn(6f, (rw - 6).toFloat())
-        val sy = y.coerceIn(6f, (rh - 6).toFloat())
+        val rawX = x.coerceIn(6f, (rw - 6).toFloat())
+        val rawY = y.coerceIn(6f, (rh - 6).toFloat())
+        val snapped = snapToSmallClickableCenter(rawX, rawY)
+        val sx = snapped.first.coerceIn(6f, (rw - 6).toFloat())
+        val sy = snapped.second.coerceIn(6f, (rh - 6).toFloat())
         if (performTap(sx, sy, 65L, label)) {
             return true
         }
@@ -972,8 +1041,11 @@ class NawaAccessibilityService : AccessibilityService() {
 
     fun performLongPressNow(x: Float, y: Float, durationMs: Long = 780L, label: String = "ضغط مطوّل"): Boolean {
         val (rw, rh) = getRealScreenSize()
-        val sx = x.coerceIn(6f, (rw - 6).toFloat())
-        val sy = y.coerceIn(6f, (rh - 6).toFloat())
+        val rawX = x.coerceIn(6f, (rw - 6).toFloat())
+        val rawY = y.coerceIn(6f, (rh - 6).toFloat())
+        val snapped = snapToSmallClickableCenter(rawX, rawY)
+        val sx = snapped.first.coerceIn(6f, (rw - 6).toFloat())
+        val sy = snapped.second.coerceIn(6f, (rh - 6).toFloat())
         val holdMs = durationMs.coerceIn(600L, 3500L)
         val displayLabel = if (label.isNotBlank() && label != "ضغط مطوّل") "ضغط مطوّل: \${label.take(20)}" else "ضغط مطوّل..."
         NawaVisualCursor.showLongPress(this, sx, sy, displayLabel, holdMs)
@@ -2236,6 +2308,9 @@ class NawaAccessibilityService : AccessibilityService() {
                                     val nh = (soft.height * (maxW.toFloat() / soft.width)).toInt().coerceAtLeast(1)
                                     Bitmap.createScaledBitmap(soft, maxW, nh, true)
                                 } else soft
+                                if (drawRuler) {
+                                    NawaLiveScreenCapture.saveCleanFrameForZoom(resized)
+                                }
                                 val calibrated = if (drawRuler) {
                                     NawaLiveScreenCapture.annotateBitmapForVision(resized, nodesJson, screenW, screenH)
                                 } else resized
@@ -4428,13 +4503,26 @@ class NawaOverlayService : Service() {
         return -1f
     }
 
-    private fun isMultiStepPrompt(rawPrompt: String): Boolean {
+    private fun hasExplicitConnector(rawPrompt: String): Boolean {
         val p = normArabic(rawPrompt)
-        val hasConnector = p.contains(" ثم ") || p.contains(" وبعدين ") || p.contains(" وبعدها ") ||
+        return p.contains(" ثم ") || p.contains(" وبعدين ") || p.contains(" وبعدها ") ||
             p.contains(" بعدها ") || p.contains(" بعدين ") ||
             Regex("\\\\sو(?:اضغط|اضغطي|اكتب|اكتبي|ابحث|ابحثي|دوس|دوسي|شغل|شغلي|افتح|افتحي|مرر|مرري|اسحب|اسحبي|انزل|انزلي|اطلع|اطلعي|اختار|اختاري|ادخل|ادخلي|ارسل|ارسلي)").containsMatchIn(p) ||
             Regex("\\\\b(then|and then|and tap|and click|and type|and search|and press|and open)\\\\b", RegexOption.IGNORE_CASE).containsMatchIn(rawPrompt)
-        if (hasConnector) return true
+    }
+
+    private fun isSearchOnlyGoal(rawPrompt: String): Boolean {
+        val p = normArabic(rawPrompt)
+        val hasSearchVerb = p.contains("ابحث") || p.contains("دور") || p.contains("فتش") ||
+            Regex("\\\\bsearch\\\\b", RegexOption.IGNORE_CASE).containsMatchIn(rawPrompt)
+        if (!hasSearchVerb) return false
+        val justPressSearchIcon = Regex("(?:اضغط|اضغطي|افتح|افتحي|دوس|دوسي|انقر|انقري|اكبس|اكبسي)\\\\s+(?:على\\\\s+|علي\\\\s+)?(?:زر\\\\s+|ايقونه\\\\s+|علامه\\\\s+)?(?:ال)?بحث").containsMatchIn(p)
+        return !justPressSearchIcon
+    }
+
+    private fun isMultiStepPrompt(rawPrompt: String): Boolean {
+        val p = normArabic(rawPrompt)
+        if (hasExplicitConnector(rawPrompt)) return true
         // Single requests mentioning BOTH an app and an in-app verb (e.g. "في يوتيوب اضغطي على البحث")
         val hasActionVerb = p.contains("اضغط") || p.contains("دوس") || p.contains("اكتب") ||
             p.contains("ابحث") || p.contains("دور") || p.contains("فتش") ||
@@ -4566,6 +4654,7 @@ class NawaOverlayService : Service() {
             val executedSuccessSignatures = mutableSetOf<String>()
             var consecutiveFailures = 0
             var anyActionExecutedOverall = false
+            var anyTerminalActionSucceeded = false
             var visualRetriesUsed = 0
             var selfCorrectionsUsed = 0
             var finalReply = ""
@@ -4592,6 +4681,7 @@ class NawaOverlayService : Service() {
                         activePrompt = steer
                         lastUserPrompt = steer
                         multiStepHint = isMultiStepPrompt(steer)
+                        anyTerminalActionSucceeded = false
                         executedLog.add("LIVE_USER_STEER at step $step: \\"$steer\\"")
                         updateLiveStatus("↻ أعدّل: \${steer.take(18)}")
                     } else {
@@ -4825,6 +4915,17 @@ class NawaOverlayService : Service() {
                                 if (actName == "launch" || actName == "launch_app" || actName == "open_browser" || actName == "open_url" || actName == "open_app_drawer" || actName == "open_settings") {
                                     stepChangedApp = true
                                 }
+                                val isSearchIncompleteAct = isSearchOnlyGoal(activePrompt) &&
+                                    (actLower == "tap" || actLower == "tap_text" || actLower == "launch" || actLower == "launch_app" || actLower == "open_browser" || actLower == "open_url")
+                                val isTerminalSuccess = !isReadOnlyAct && !stepNeedsSearchSubmit && !isSearchIncompleteAct
+                                if (isTerminalSuccess) {
+                                    anyTerminalActionSucceeded = true
+                                }
+                                // Strict single-goal lock: once the requested action succeeds, STOP executing
+                                // any extra bundled actions returned by the model in the same response!
+                                if (isTerminalSuccess && !hasExplicitConnector(activePrompt)) {
+                                    break
+                                }
                             } else if (actName == "tap_text") {
                                 consecutiveFailures += 1
                                 executedLog.add("step $step: tap_text($targetPreview) -> text node not found in accessibility tree! If you SEE it anywhere in THIS liveFrame screenshot (even inside a website/WebView/game/icon), immediately call action='tap' with exact xNorm and yNorm from the 0..1000 ruler! Do NOT press random buttons and ONLY scroll if it is genuinely NOT visible in liveFrame.")
@@ -4874,6 +4975,7 @@ class NawaOverlayService : Service() {
                             if (hit != null) {
                                 stepExecutedCount += 1
                                 anyActionExecutedOverall = true
+                                anyTerminalActionSucceeded = true
                                 finalReply = "أضغط الآن على «$candidateBtn»."
                                 executedLog.add("step $step: exact_node_rescue($candidateBtn) -> ok")
                             }
@@ -4935,9 +5037,15 @@ class NawaOverlayService : Service() {
                         if (finalReply.isBlank()) finalReply = "تم تنفيذ الطلب بالفعل وتوقفت فوراً."
                         break
                     }
+                    val explicitMultiStep = hasExplicitConnector(activePrompt)
+                    // Strict hard-stop on success: once the requested non-chained action succeeded,
+                    // STOP immediately so Nawa can NEVER start extra steps or ruin what she just did!
+                    if (anyTerminalActionSucceeded && !explicitMultiStep && !stepNeedsSearchSubmit) {
+                        break
+                    }
                     // Strict stop-on-success: when the server marks done and an action already executed,
                     // STOP immediately unless a search box still needs its Enter/Search button tapped!
-                    if (serverDone && anyActionExecutedOverall && !stepNeedsSearchSubmit && !(multiStepHint && step == 1 && stepChangedApp)) {
+                    if (serverDone && anyActionExecutedOverall && !stepNeedsSearchSubmit && !(explicitMultiStep && step == 1 && stepChangedApp)) {
                         break
                     }
                     if (stepNeedsVerifyRetry && step < maxSteps && selfCorrectionsUsed < 1 && (stepNeedsSearchSubmit || !serverDone)) {
@@ -4960,11 +5068,11 @@ class NawaOverlayService : Service() {
                     }
                     if (stepExecutedCount == 0 && !canVisualRetry) break
                     // Stop cleanly the moment the server says the task is DONE!
-                    if (serverDone && !stepNeedsSearchSubmit && !canVisualRetry && !(multiStepHint && step == 1 && stepChangedApp)) break
+                    if (serverDone && !stepNeedsSearchSubmit && !canVisualRetry && !(explicitMultiStep && step == 1 && stepChangedApp)) break
                     val pureScrollOnly = (np.contains("انزل") || np.contains("مرر") || np.contains("اسحب") || np.contains("اطلع") || np.contains("لليمين") || np.contains("لليسار")) &&
                         !np.contains("اضغط") && !np.contains("دوس") && !np.contains("انقر") && !np.contains("اكبس") && !np.contains("ابحث") && !np.contains("افتح") && !np.contains("شغل")
                     val shouldContinueAfterScroll = stepDidScroll && !pureScrollOnly && !serverDone
-                    if (!canVisualRetry && !shouldContinueAfterScroll && serverDone && !(multiStepHint && step == 1 && stepChangedApp)) break
+                    if (!canVisualRetry && !shouldContinueAfterScroll && serverDone && !(explicitMultiStep && step == 1 && stepChangedApp)) break
                     if (step >= maxSteps) break
 
                     // Wait for the new app/screen to settle before Nawa takes the next closed-loop screenshot
@@ -5141,6 +5249,68 @@ class NawaOverlayService : Service() {
             }
         }
         return null
+    }
+
+    private fun refineTapWithZoomCrop(
+        act: JSONObject,
+        userPrompt: String,
+        rw: Int,
+        rh: Int,
+        roughX: Float,
+        roughY: Float
+    ): Pair<Float, Float>? {
+        if (rw <= 1 || rh <= 1) return null
+        if (!act.optBoolean("needsZoomRefine", false) || act.optInt("elementId", -1) > 0) return null
+        return try {
+            val baseUrl = BridgeConfig.getServerUrl(this).trimEnd('/')
+            if (baseUrl.isEmpty()) return null
+            val cxNorm = (roughX.toDouble() / rw.toDouble()) * 1000.0
+            val cyNorm = (roughY.toDouble() / rh.toDouble()) * 1000.0
+            val boxW = act.optInt("boxW", 0)
+            val boxH = act.optInt("boxH", 0)
+            val isTiny = (boxW in 1..120) || (boxH in 1..70)
+            val halfW = if (isTiny) 155.0 else 195.0
+            val halfH = if (isTiny) 95.0 else 115.0
+            val crop = NawaLiveScreenCapture.createZoomCropForTap(cxNorm, cyNorm, halfW, halfH, 960) ?: return null
+            val targetLabel = act.optString("text", "").trim().ifEmpty { userPrompt.take(80) }
+            val payload = JSONObject()
+                .put("cropBase64", crop.base64)
+                .put("mimeType", "image/jpeg")
+                .put("targetLabel", targetLabel)
+                .put("userPrompt", userPrompt.take(240))
+            val conn = (URL("\${baseUrl}/api/skydive/refine-tap").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 4500
+                readTimeout = 9000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            }
+            try {
+                conn.outputStream.use { os ->
+                    os.write(payload.toString().toByteArray(Charsets.UTF_8))
+                }
+                if (conn.responseCode !in 200..299) return null
+                val body = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val resp = JSONObject(body)
+                if (!resp.optBoolean("found", false)) return null
+                val conf = resp.optDouble("confidence", 0.0)
+                if (conf < 0.30) return null
+                var lx = resp.optDouble("xNorm", Double.NaN)
+                var ly = resp.optDouble("yNorm", Double.NaN)
+                if (lx.isNaN() || ly.isNaN()) return null
+                if (lx in 0.0..1.0) lx *= 1000.0
+                if (ly in 0.0..1.0) ly *= 1000.0
+                val fullXNorm = crop.xMinNorm + (lx.coerceIn(0.0, 1000.0) / 1000.0) * (crop.xMaxNorm - crop.xMinNorm)
+                val fullYNorm = crop.yMinNorm + (ly.coerceIn(0.0, 1000.0) / 1000.0) * (crop.yMaxNorm - crop.yMinNorm)
+                val px = ((fullXNorm / 1000.0) * rw.toDouble()).toFloat().coerceIn(6f, (rw - 6).toFloat())
+                val py = ((fullYNorm / 1000.0) * rh.toDouble()).toFloat().coerceIn(6f, (rh - 6).toFloat())
+                Pair(px, py)
+            } finally {
+                try { conn.disconnect() } catch (_: Throwable) {}
+            }
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun executeDeviceAction(act: JSONObject, userPrompt: String = lastUserPrompt): Boolean {
@@ -5328,6 +5498,14 @@ class NawaOverlayService : Service() {
                             y = elHit.second
                         }
                         val holdDur = act.optLong("durationMs", 780L).coerceIn(600L, 3500L)
+                        if (x >= 0f && y >= 0f && act.optBoolean("needsZoomRefine", false) && act.optInt("elementId", -1) <= 0) {
+                            NawaVisualCursor.showStatus(this, "🎯 أدقّق التصويب...", 1600L)
+                            val refined = refineTapWithZoomCrop(act, userPrompt, rw, rh, x, y)
+                            if (refined != null) {
+                                x = refined.first
+                                y = refined.second
+                            }
+                        }
                         runWithOverlayHidden(150L) {
                             if (x >= 0f && y >= 0f) {
                                 val defaultLbl = if (action == "long_press") "ضغط مطوّل" else "ضغط"
@@ -6223,6 +6401,170 @@ object NawaLiveScreenCapture {
     @Volatile private var lastEncodedSeq: Long = -1L
     @Volatile private var onStoppedCallback: (() -> Unit)? = null
 
+    private val cleanZoomLock = Object()
+    @Volatile private var latestCleanForZoom: Bitmap? = null
+
+    data class ZoomCropResult(
+        val base64: String,
+        val xMinNorm: Double,
+        val yMinNorm: Double,
+        val xMaxNorm: Double,
+        val yMaxNorm: Double
+    )
+
+    fun saveCleanFrameForZoom(src: Bitmap) {
+        if (src.isRecycled || src.width <= 0 || src.height <= 0) return
+        try {
+            val maxEdge = 1280
+            val copy = if (src.width > maxEdge || src.height > maxEdge) {
+                val scale = maxEdge.toFloat() / maxOf(src.width, src.height).toFloat()
+                val nw = (src.width * scale).toInt().coerceAtLeast(1)
+                val nh = (src.height * scale).toInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(src, nw, nh, true)
+            } else {
+                src.copy(Bitmap.Config.ARGB_8888, false)
+            }
+            val old: Bitmap?
+            synchronized(cleanZoomLock) {
+                old = latestCleanForZoom
+                latestCleanForZoom = copy
+            }
+            if (old != null && old !== copy && !old.isRecycled) {
+                try { old.recycle() } catch (_: Throwable) {}
+            }
+        } catch (_: Throwable) {}
+    }
+
+    /**
+     * Crops a tight patch around (centerXNorm, centerYNorm) in 0..1000 space from the latest clean
+     * unannotated screenshot, magnifies it up to ~960px (2.4x–3.2x zoom), and draws an ultra-fine
+     * 0..1000 ruler along the top/left edges so the server refiner hits small icons dead-center.
+     */
+    fun createZoomCropForTap(
+        centerXNorm: Double,
+        centerYNorm: Double,
+        halfNormW: Double = 195.0,
+        halfNormH: Double = 115.0,
+        outMaxW: Int = 960
+    ): ZoomCropResult? {
+        var patch: Bitmap? = null
+        var xMinNorm = 0.0
+        var yMinNorm = 0.0
+        var xMaxNorm = 1000.0
+        var yMaxNorm = 1000.0
+
+        val extractFrom = fun(src: Bitmap): Boolean {
+            if (src.isRecycled || src.width < 100 || src.height < 100) return false
+            val bw = src.width
+            val bh = src.height
+            val winW = ((halfNormW * 2.0) / 1000.0 * bw).toInt().coerceIn(96, bw)
+            val winH = ((halfNormH * 2.0) / 1000.0 * bh).toInt().coerceIn(72, bh)
+            val cx = ((centerXNorm.coerceIn(0.0, 1000.0) / 1000.0) * bw).toInt()
+            val cy = ((centerYNorm.coerceIn(0.0, 1000.0) / 1000.0) * bh).toInt()
+            val left = (cx - winW / 2).coerceIn(0, (bw - winW).coerceAtLeast(0))
+            val top = (cy - winH / 2).coerceIn(0, (bh - winH).coerceAtLeast(0))
+            patch = try { Bitmap.createBitmap(src, left, top, winW, winH) } catch (_: Throwable) { null }
+            if (patch == null) return false
+            xMinNorm = (left.toDouble() / bw.toDouble()) * 1000.0
+            yMinNorm = (top.toDouble() / bh.toDouble()) * 1000.0
+            xMaxNorm = ((left + winW).toDouble() / bw.toDouble()) * 1000.0
+            yMaxNorm = ((top + winH).toDouble() / bh.toDouble()) * 1000.0
+            return true
+        }
+
+        val okClean = synchronized(cleanZoomLock) {
+            val bmp = latestCleanForZoom
+            if (bmp != null) extractFrom(bmp) else false
+        }
+        if (!okClean) {
+            val okLive = synchronized(frameLock) {
+                val bmp = latestBitmap
+                if (bmp != null) extractFrom(bmp) else false
+            }
+            if (!okLive) return null
+        }
+
+        val rawPatch = patch ?: return null
+        var scaled: Bitmap? = null
+        var mutable: Bitmap? = null
+        return try {
+            val scaleUp = minOf(
+                outMaxW.toFloat() / rawPatch.width.toFloat(),
+                960f / rawPatch.height.toFloat()
+            ).coerceIn(1f, 4.0f)
+            val outW = (rawPatch.width * scaleUp).toInt().coerceAtLeast(rawPatch.width)
+            val outH = (rawPatch.height * scaleUp).toInt().coerceAtLeast(rawPatch.height)
+            val s = Bitmap.createScaledBitmap(rawPatch, outW, outH, true)
+            scaled = s
+            if (s !== rawPatch) rawPatch.recycle()
+            val m = s.copy(Bitmap.Config.ARGB_8888, true) ?: return null
+            mutable = m
+            if (m !== s) s.recycle()
+
+            val canvas = Canvas(m)
+            val w = m.width.toFloat()
+            val h = m.height.toFloat()
+            val hairPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(46, 45, 212, 191)
+                strokeWidth = 1.1f
+                pathEffect = DashPathEffect(floatArrayOf(6f, 10f), 0f)
+            }
+            val midPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(72, 45, 212, 191)
+                strokeWidth = 1.5f
+                pathEffect = DashPathEffect(floatArrayOf(8f, 8f), 0f)
+            }
+            val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(220, 45, 212, 191)
+                strokeWidth = 1.6f
+            }
+            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(150, 15, 23, 42)
+            }
+            val txtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(245, 94, 234, 212)
+                textSize = (w * 0.020f).coerceIn(13f, 18f)
+                isFakeBoldText = true
+                textAlign = Paint.Align.CENTER
+            }
+            val guides = intArrayOf(250, 500, 750)
+            for (g in guides) {
+                val p = if (g == 500) midPaint else hairPaint
+                val gx = w * (g / 1000f)
+                val gy = h * (g / 1000f)
+                canvas.drawLine(gx, 0f, gx, h, p)
+                canvas.drawLine(0f, gy, w, gy, p)
+            }
+            val ticks = intArrayOf(100, 200, 300, 400, 500, 600, 700, 800, 900)
+            for (tv in ticks) {
+                val fx = w * (tv / 1000f)
+                val fy = h * (tv / 1000f)
+                canvas.drawLine(fx, 0f, fx, 8f, tickPaint)
+                canvas.drawLine(0f, fy, 8f, fy, tickPaint)
+                if (tv % 100 == 0) {
+                    val tw = 34f
+                    val th = 16f
+                    canvas.drawRect(fx - tw / 2f, 0f, fx + tw / 2f, th, bgPaint)
+                    canvas.drawText(tv.toString(), fx, th - 3f, txtPaint)
+                    val lw = 34f
+                    val lh = 16f
+                    canvas.drawRect(0f, fy - lh / 2f, lw, fy + lh / 2f, bgPaint)
+                    canvas.drawText(tv.toString(), lw / 2f, fy + 4.5f, txtPaint)
+                }
+            }
+            val out = ByteArrayOutputStream()
+            m.compress(Bitmap.CompressFormat.JPEG, 88, out)
+            val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+            ZoomCropResult(b64, xMinNorm, yMinNorm, xMaxNorm, yMaxNorm)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try { val m = mutable; if (m != null && !m.isRecycled) m.recycle() } catch (_: Throwable) {}
+            try { val s = scaled; if (s != null && !s.isRecycled && s !== mutable) s.recycle() } catch (_: Throwable) {}
+            try { if (!rawPatch.isRecycled && rawPatch !== scaled && rawPatch !== mutable) rawPatch.recycle() } catch (_: Throwable) {}
+        }
+    }
+
     fun isActive(): Boolean = active && mediaProjection != null && virtualDisplay != null
 
     fun getLatestFrameSeq(): Long = frameSeq
@@ -6518,6 +6860,9 @@ object NawaLiveScreenCapture {
             } else {
                 raw
             }
+            if (drawOverlay) {
+                saveCleanFrameForZoom(scaled)
+            }
             val finalBmp = if (drawOverlay) {
                 val annotated = annotateBitmapForVision(scaled, nodesJson, screenW, screenH)
                 if (annotated !== scaled) scaled.recycle()
@@ -6614,6 +6959,10 @@ object NawaLiveScreenCapture {
             lastEncodedB64 = null
             lastEncodedSeq = -1L
             frameLock.notifyAll()
+        }
+        synchronized(cleanZoomLock) {
+            try { latestCleanForZoom?.recycle() } catch (_: Throwable) {}
+            latestCleanForZoom = null
         }
         cb?.invoke()
     }

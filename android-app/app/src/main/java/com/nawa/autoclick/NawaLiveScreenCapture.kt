@@ -48,6 +48,170 @@ object NawaLiveScreenCapture {
     @Volatile private var lastEncodedSeq: Long = -1L
     @Volatile private var onStoppedCallback: (() -> Unit)? = null
 
+    private val cleanZoomLock = Object()
+    @Volatile private var latestCleanForZoom: Bitmap? = null
+
+    data class ZoomCropResult(
+        val base64: String,
+        val xMinNorm: Double,
+        val yMinNorm: Double,
+        val xMaxNorm: Double,
+        val yMaxNorm: Double
+    )
+
+    fun saveCleanFrameForZoom(src: Bitmap) {
+        if (src.isRecycled || src.width <= 0 || src.height <= 0) return
+        try {
+            val maxEdge = 1280
+            val copy = if (src.width > maxEdge || src.height > maxEdge) {
+                val scale = maxEdge.toFloat() / maxOf(src.width, src.height).toFloat()
+                val nw = (src.width * scale).toInt().coerceAtLeast(1)
+                val nh = (src.height * scale).toInt().coerceAtLeast(1)
+                Bitmap.createScaledBitmap(src, nw, nh, true)
+            } else {
+                src.copy(Bitmap.Config.ARGB_8888, false)
+            }
+            val old: Bitmap?
+            synchronized(cleanZoomLock) {
+                old = latestCleanForZoom
+                latestCleanForZoom = copy
+            }
+            if (old != null && old !== copy && !old.isRecycled) {
+                try { old.recycle() } catch (_: Throwable) {}
+            }
+        } catch (_: Throwable) {}
+    }
+
+    /**
+     * Crops a tight patch around (centerXNorm, centerYNorm) in 0..1000 space from the latest clean
+     * unannotated screenshot, magnifies it up to ~960px (2.4x–3.2x zoom), and draws an ultra-fine
+     * 0..1000 ruler along the top/left edges so the server refiner hits small icons dead-center.
+     */
+    fun createZoomCropForTap(
+        centerXNorm: Double,
+        centerYNorm: Double,
+        halfNormW: Double = 195.0,
+        halfNormH: Double = 115.0,
+        outMaxW: Int = 960
+    ): ZoomCropResult? {
+        var patch: Bitmap? = null
+        var xMinNorm = 0.0
+        var yMinNorm = 0.0
+        var xMaxNorm = 1000.0
+        var yMaxNorm = 1000.0
+
+        val extractFrom = fun(src: Bitmap): Boolean {
+            if (src.isRecycled || src.width < 100 || src.height < 100) return false
+            val bw = src.width
+            val bh = src.height
+            val winW = ((halfNormW * 2.0) / 1000.0 * bw).toInt().coerceIn(96, bw)
+            val winH = ((halfNormH * 2.0) / 1000.0 * bh).toInt().coerceIn(72, bh)
+            val cx = ((centerXNorm.coerceIn(0.0, 1000.0) / 1000.0) * bw).toInt()
+            val cy = ((centerYNorm.coerceIn(0.0, 1000.0) / 1000.0) * bh).toInt()
+            val left = (cx - winW / 2).coerceIn(0, (bw - winW).coerceAtLeast(0))
+            val top = (cy - winH / 2).coerceIn(0, (bh - winH).coerceAtLeast(0))
+            patch = try { Bitmap.createBitmap(src, left, top, winW, winH) } catch (_: Throwable) { null }
+            if (patch == null) return false
+            xMinNorm = (left.toDouble() / bw.toDouble()) * 1000.0
+            yMinNorm = (top.toDouble() / bh.toDouble()) * 1000.0
+            xMaxNorm = ((left + winW).toDouble() / bw.toDouble()) * 1000.0
+            yMaxNorm = ((top + winH).toDouble() / bh.toDouble()) * 1000.0
+            return true
+        }
+
+        val okClean = synchronized(cleanZoomLock) {
+            val bmp = latestCleanForZoom
+            if (bmp != null) extractFrom(bmp) else false
+        }
+        if (!okClean) {
+            val okLive = synchronized(frameLock) {
+                val bmp = latestBitmap
+                if (bmp != null) extractFrom(bmp) else false
+            }
+            if (!okLive) return null
+        }
+
+        val rawPatch = patch ?: return null
+        var scaled: Bitmap? = null
+        var mutable: Bitmap? = null
+        return try {
+            val scaleUp = minOf(
+                outMaxW.toFloat() / rawPatch.width.toFloat(),
+                960f / rawPatch.height.toFloat()
+            ).coerceIn(1f, 4.0f)
+            val outW = (rawPatch.width * scaleUp).toInt().coerceAtLeast(rawPatch.width)
+            val outH = (rawPatch.height * scaleUp).toInt().coerceAtLeast(rawPatch.height)
+            val s = Bitmap.createScaledBitmap(rawPatch, outW, outH, true)
+            scaled = s
+            if (s !== rawPatch) rawPatch.recycle()
+            val m = s.copy(Bitmap.Config.ARGB_8888, true) ?: return null
+            mutable = m
+            if (m !== s) s.recycle()
+
+            val canvas = Canvas(m)
+            val w = m.width.toFloat()
+            val h = m.height.toFloat()
+            val hairPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(46, 45, 212, 191)
+                strokeWidth = 1.1f
+                pathEffect = DashPathEffect(floatArrayOf(6f, 10f), 0f)
+            }
+            val midPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(72, 45, 212, 191)
+                strokeWidth = 1.5f
+                pathEffect = DashPathEffect(floatArrayOf(8f, 8f), 0f)
+            }
+            val tickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(220, 45, 212, 191)
+                strokeWidth = 1.6f
+            }
+            val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(150, 15, 23, 42)
+            }
+            val txtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.argb(245, 94, 234, 212)
+                textSize = (w * 0.020f).coerceIn(13f, 18f)
+                isFakeBoldText = true
+                textAlign = Paint.Align.CENTER
+            }
+            val guides = intArrayOf(250, 500, 750)
+            for (g in guides) {
+                val p = if (g == 500) midPaint else hairPaint
+                val gx = w * (g / 1000f)
+                val gy = h * (g / 1000f)
+                canvas.drawLine(gx, 0f, gx, h, p)
+                canvas.drawLine(0f, gy, w, gy, p)
+            }
+            val ticks = intArrayOf(100, 200, 300, 400, 500, 600, 700, 800, 900)
+            for (tv in ticks) {
+                val fx = w * (tv / 1000f)
+                val fy = h * (tv / 1000f)
+                canvas.drawLine(fx, 0f, fx, 8f, tickPaint)
+                canvas.drawLine(0f, fy, 8f, fy, tickPaint)
+                if (tv % 100 == 0) {
+                    val tw = 34f
+                    val th = 16f
+                    canvas.drawRect(fx - tw / 2f, 0f, fx + tw / 2f, th, bgPaint)
+                    canvas.drawText(tv.toString(), fx, th - 3f, txtPaint)
+                    val lw = 34f
+                    val lh = 16f
+                    canvas.drawRect(0f, fy - lh / 2f, lw, fy + lh / 2f, bgPaint)
+                    canvas.drawText(tv.toString(), lw / 2f, fy + 4.5f, txtPaint)
+                }
+            }
+            val out = ByteArrayOutputStream()
+            m.compress(Bitmap.CompressFormat.JPEG, 88, out)
+            val b64 = Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+            ZoomCropResult(b64, xMinNorm, yMinNorm, xMaxNorm, yMaxNorm)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            try { val m = mutable; if (m != null && !m.isRecycled) m.recycle() } catch (_: Throwable) {}
+            try { val s = scaled; if (s != null && !s.isRecycled && s !== mutable) s.recycle() } catch (_: Throwable) {}
+            try { if (!rawPatch.isRecycled && rawPatch !== scaled && rawPatch !== mutable) rawPatch.recycle() } catch (_: Throwable) {}
+        }
+    }
+
     fun isActive(): Boolean = active && mediaProjection != null && virtualDisplay != null
 
     fun getLatestFrameSeq(): Long = frameSeq
@@ -343,6 +507,9 @@ object NawaLiveScreenCapture {
             } else {
                 raw
             }
+            if (drawOverlay) {
+                saveCleanFrameForZoom(scaled)
+            }
             val finalBmp = if (drawOverlay) {
                 val annotated = annotateBitmapForVision(scaled, nodesJson, screenW, screenH)
                 if (annotated !== scaled) scaled.recycle()
@@ -439,6 +606,10 @@ object NawaLiveScreenCapture {
             lastEncodedB64 = null
             lastEncodedSeq = -1L
             frameLock.notifyAll()
+        }
+        synchronized(cleanZoomLock) {
+            try { latestCleanForZoom?.recycle() } catch (_: Throwable) {}
+            latestCleanForZoom = null
         }
         cb?.invoke()
     }
