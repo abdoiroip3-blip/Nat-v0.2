@@ -35,6 +35,9 @@ export interface NawaAndroidBridgeApi {
 declare global {
   interface Window {
     NawaAndroid?: NawaAndroidBridgeApi;
+    documentPictureInPicture?: {
+      requestWindow?: (options?: { width?: number; height?: number }) => Promise<Window>;
+    };
   }
 }
 

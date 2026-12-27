@@ -114,6 +114,9 @@ import {
   detectSingleSkydiveIntent,
   doesActionFulfillSingleIntent,
   evaluateAutonomousStop,
+  filterLiteralSkydiveActions,
+  hasExplicitMultiStepConnector,
+  isNegatedOrNonActionPrompt,
   isSingleStepAndroidGoal,
   recordExecutedAndroidAction,
   type ExecutedAndroidAction,
@@ -4100,9 +4103,12 @@ async function createApp() {
         return;
       }
 
+      const isNonActionOrNegated = isNegatedOrNonActionPrompt(effectivePrompt);
+
       // Ironclad stay-on-screen firewall for Skydive
       const skydiveExplicitlyLeavesApp =
-        /(?:افتحي|افتح|شغلي|شغل|ادخلي|ادخل|وديني|روح|روحي|انتقلي|انتقل|طلعي|طلع|وريني|ثبتي|ثبت|حملي|حمل|نزلي|نزل|حدثي|حدث|الغاء تثبيت|احذفي|احذف|الاعدادات|اعدادات|الضبط|درج التطبيقات|قائمه التطبيقات|الشاشه الرئيسيه|الرئيسيه|المتصفح|متصفح|كروم|فايرفوكس|الويب|رابط|موقع (?!هذا|هذه)|https?:\/\/|\b(?:open|launch|switch|install|uninstall|settings|browser|chrome|firefox|home screen)\b)/i.test(
+        !isNonActionOrNegated &&
+        /(?:افتحي|افتح|شغلي|شغل|ادخلي|ادخل|وديني|روح|روحي|انتقلي|انتقل|طلعي|طلع|وريني|ثبتي|ثبت|حملي|حمل|نزلي|نزل|حدثي|حدث|الغاء تثبيت|احذفي|احذف|الاعدادات|اعدادات|الضبط|درج التطبيقات|قائمه التطبيقات|الشاشه الرئيسيه|الرئيسيه|المتصفح|متصفح|كروم|فايرفوكس|الويب|موقع (?!هذا|هذه)|https?:\/\/|\b(?:open|launch|switch|install|uninstall|settings|browser|chrome|firefox|home screen)\b)/i.test(
           normalizedPrompt
         ) &&
         !/(?:افتحي?|افتح|شغلي?|شغل)\s+(?:ال)?(?:ملف|فيديو|مقطع|صوره|قائمه|خيار|زر|تبويب|اعداد|رابط هذا|التعليقات|الوصف|اول|ثاني|ثالث)/i.test(
@@ -4110,6 +4116,7 @@ async function createApp() {
         ) &&
         !/(?:في (?:ال)?شاشه الحاليه|هنا|علي الشاشه)/i.test(normalizedPrompt);
       const skydiveHasLaunchVerb =
+        !isNonActionOrNegated &&
         /(?:افتح|شغل|ادخل|وديني|روح|طلع|وريني|ثبت|حمل|نزل|حدث|الغي تثبيت|open|launch|switch)/i.test(
           normalizedPrompt
         );
@@ -4163,13 +4170,14 @@ async function createApp() {
         'قوانين عزل صارمة جداً (لا استثناءات):',
         '- أنتِ لستِ شات البرمجة أو المساعد النصي! يُمنع منعاً باتاً كتابة أي سكربت أو كود أو HTML أو CSS أو JSON أو markdown أو معاينة أو محرر أوامر أو Overlord HUD أو اقتراحات جانبية أو روابط.',
         '- إذا طلب المستخدم الضغط على "زر" أو "أيقونة" أو "عنصر" أو قال "أبغا زر..." أثناء وجوده على الشاشة، المقصود الضغط على الزر الموجود فعلاً على الشاشة — لا تصمّمي زراً أبداً!',
-        '- نفّذي ما طلبه المستخدم بالضبط وحده فقط! إذا طلب الضغط على زر معين، اضغطي عليه مباشرة ولا تضغطي أي شيء آخر قبله أو بعده.',
+        '- نفّذي ما طلبه المستخدم بالحرف الواحد فقط — لا شيء قبله ولا شيء بعده ولا أي فعل خارج ما قاله! يُمنع التمرير أو البحث أو الكتابة أو فتح تطبيق/متصفح أو الضغط على أي عنصر إضافي لم يطلبه المستخدم صراحةً.',
+        '- إذا كان الأمر منفياً (مثل «لا تضغط...» أو «لا تفتح...») أو سؤالاً معرفياً لا يطلب فعلاً، لا تستدعي android_autoclick إطلاقاً وأجيبي باختصار.',
         'قوانين التصويب الدقيق (حاسمة لمنع الضغط فوق أو تحت أو بجانب الزر):',
         '- الصورة المرفقة هي لقطة شاشة كاملة ونقية 100% بدون أي خطوط أو أرقام مرسومة عليها — اعتمدي عليها مباشرةً لتحديد الموقع البصري الحقيقي بدقة.',
         '- قائمة screenSnapshot.nodes هي مرجع نصي لمراكز عناصر أندرويد (مع order #N والإحداثيات xNorm/yNorm). مرّري elementId: N فقط إذا كان نص العنصر في القائمة مطابقاً حرفياً للزر المطلوب!',
         '- إذا لم يوجد عنصر مطابق حرفياً في القائمة (أيقونة، WebView، لعبة، فيديو، زر غير مُسمّى)، مرّري action: "tap" مع xNorm و yNorm (0..1000) في المركز البصري الحقيقي للزر/الأيقونة نفسه مع text يصف العنصر بدقة (ولا تخمّني أبداً وسط الشاشة أو زراً عشوائياً!).',
-        '- للبحث داخل التطبيق المفتوح: إذا ظهر مربع كتابة أو أيقونة عدسة، استخدمي action: "search" بنص البحث أو اضغطي أولاً على أيقونة العدسة.',
-        '- عند وجود أكثر من خطوة صريحة (مثل "افتح يوتيوب ثم ابحث...") نفّذي الخطوة الحالية فقط وأضيفي [[SKYDIVE_CONTINUE]] فقط إذا بقيت خطوة أخرى لم تُنفَّذ بعد.',
+        '- للبحث داخل التطبيق المفتوح (فقط إذا طلب المستخدم البحث صراحةً): إذا ظهر مربع كتابة أو أيقونة عدسة، استخدمي action: "search" بنص البحث أو اضغطي أولاً على أيقونة العدسة.',
+        '- عند وجود أكثر من خطوة صريحة (مثل "افتح يوتيوب ثم ابحث...") نفّذي الخطوة الحالية فقط وأضيفي [[SKYDIVE_CONTINUE]] فقط إذا بقيت خطوة صريحة أخرى لم تُنفَّذ بعد.',
         smartStopRulesBlock,
       ].join('\n');
 
@@ -4225,10 +4233,12 @@ async function createApp() {
       let info = extractGeminiResponseInfo(mainResp);
       let rawCalls = (mainResp.functionCalls || []).filter((c) => c?.name === 'android_autoclick');
 
-      // Pure action force-call if Gemini answered only in prose for an obvious screen command
-      const looksActionable = /(?:افتح|شغل|وديني|روح|ادخل|قائمة|درج|متصفح|اعدادات|ضبط|رجوع|ارجع|انزل|اطلع|اضغط|دوس|انقر|اكبس|كليك|اختار|فعل|بدل|حول|داكن|فاتح|مطول|اكتب|ابحث|دور|فتش|اسحب|مرر|تحت|فوق|يمين|يسار|اقفل|شورت|ريلز|فيديو|مقطع|زر|اول|ثاني|ثالث|موافق|حفظ|نسخ|مسح|open|launch|tap|click|press|scroll|swipe|search|type|back|home)/i.test(
-        normalizedPrompt
-      );
+      // Pure action force-call if Gemini answered only in prose for an obvious literal screen command
+      const looksActionable =
+        !isNonActionOrNegated &&
+        /(?:افتح|شغل|وديني|روح|ادخل|قائمة|درج|متصفح|اعدادات|ضبط|رجوع|ارجع|انزل|اطلع|اضغط|دوس|انقر|اكبس|كليك|اختار|فعل|بدل|حول|داكن|فاتح|مطول|اكتب|ابحث|دور|فتش|اسحب|مرر|تحت|فوق|يمين|يسار|اقفل|شورت|ريلز|فيديو|مقطع|زر|اول|ثاني|ثالث|موافق|حفظ|نسخ|مسح|open|launch|tap|click|press|scroll|swipe|search|type|back|home)/i.test(
+          normalizedPrompt
+        );
       if (rawCalls.length === 0 && looksActionable && !abortCtrl.signal.aborted) {
         try {
           const forcedResp = await generateWithRetry(
@@ -4302,11 +4312,16 @@ async function createApp() {
       const wantsSkydiveContinue = /\[\[SKYDIVE_CONTINUE\]\]/i.test(info.text || '');
       let finalReply = sanitizeSkydiveReply(info.text || '', deviceActions.length > 0);
 
-      // Deterministic search / scroll fallbacks
-      if (deviceActions.length === 0 && !abortCtrl.signal.aborted) {
+      // Deterministic standalone literal search / scroll fallbacks (NEVER trigger on negated, questioned, or chained prompts!)
+      if (
+        deviceActions.length === 0 &&
+        !isNonActionOrNegated &&
+        !hasExplicitMultiStepConnector(effectivePrompt) &&
+        !abortCtrl.signal.aborted
+      ) {
         const isExplicitTapToo = /(?:اضغط|دوس|انقر|اكبس|كليك|tap|click)/i.test(normalizedPrompt);
         const searchMatch = normalizedPrompt.match(
-          /(?:ابحثي|ابحث|دوري|دورلي|دور|فتشي|فتش|\bsearch\b)(?:\s+(?:لي|لنا))?(?:\s+(?:في|على|علي|ب|in)\s+(?:اليوتيوب|يوتيوب|youtube|بلاي سطور|بلاي ستور|متجر بلاي|المتجر|جوجل|قوقل|google|المتصفح|متصفح|كروم|chrome|الويب|التطبيق))?(?:\s+(?:عن|على|علي|for))?\s+(.+)$/i
+          /^(?:ابحثي|ابحث|دوري|دورلي|دور|فتشي|فتش|\bsearch\b)(?:\s+(?:لي|لنا))?(?:\s+(?:في|على|علي|ب|in)\s+(?:اليوتيوب|يوتيوب|youtube|بلاي سطور|بلاي ستور|متجر بلاي|المتجر|جوجل|قوقل|google|المتصفح|متصفح|كروم|chrome|الويب|التطبيق))?(?:\s+(?:عن|على|علي|for))?\s+(.+)$/i
         );
         if (searchMatch && searchMatch[1] && !isExplicitTapToo) {
           const extractedQuery = searchMatch[1]
@@ -4319,16 +4334,16 @@ async function createApp() {
           }
         }
         if (deviceActions.length === 0 && !isExplicitTapToo) {
-          if (/(?:(?:انزل|انزلي|اسحب|اسحبي|مرر|مرري)\s*(?:لي\s*)?(?:للاسفل|الاسفل|اسفل|لتحت|تحت)|scroll down)/i.test(normalizedPrompt)) {
+          if (/^(?:(?:انزل|انزلي|اسحب|اسحبي|مرر|مرري)\s*(?:لي\s*)?(?:للاسفل|الاسفل|اسفل|لتحت|تحت)|scroll down)$/i.test(normalizedPrompt)) {
             deviceActions.push({ action: 'scroll_down' });
             finalReply = 'أمرر للأسفل الآن.';
-          } else if (/(?:(?:اطلع|اطلعي|اسحب|اسحبي|مرر|مرري)\s*(?:لي\s*)?(?:للاعلى|الاعلى|اعلى|لفوق|فوق)|scroll up)/i.test(normalizedPrompt)) {
+          } else if (/^(?:(?:اطلع|اطلعي|اسحب|اسحبي|مرر|مرري)\s*(?:لي\s*)?(?:للاعلى|الاعلى|اعلى|لفوق|فوق)|scroll up)$/i.test(normalizedPrompt)) {
             deviceActions.push({ action: 'scroll_up' });
             finalReply = 'أمرر للأعلى الآن.';
-          } else if (/(?:(?:اسحب|اسحبي|مرر|مرري|روح|روحي)\s*(?:لي\s*)?(?:لليمين|اليمين|يمين)|scroll right)/i.test(normalizedPrompt)) {
+          } else if (/^(?:(?:اسحب|اسحبي|مرر|مرري|روح|روحي)\s*(?:لي\s*)?(?:لليمين|اليمين|يمين)|scroll right)$/i.test(normalizedPrompt)) {
             deviceActions.push({ action: 'scroll_right' });
             finalReply = 'أمرر لليمين الآن.';
-          } else if (/(?:(?:اسحب|اسحبي|مرر|مرري|روح|روحي)\s*(?:لي\s*)?(?:لليسار|اليسار|يسار)|scroll left)/i.test(normalizedPrompt)) {
+          } else if (/^(?:(?:اسحب|اسحبي|مرر|مرري|روح|روحي)\s*(?:لي\s*)?(?:لليسار|اليسار|يسار)|scroll left)$/i.test(normalizedPrompt)) {
             deviceActions.push({ action: 'scroll_left' });
             finalReply = 'أمرر لليسار الآن.';
           }
@@ -4582,45 +4597,10 @@ async function createApp() {
         }
       }
 
-      const prevAlreadySucceededAnyNonReadOnly = prevActionLogStrings.some((s) => {
-        if (!s.includes('-> ok') || s.includes('BUT search/enter')) return false;
-        const m = s.match(/step\s+\d+:\s*([a-z_]+)\(/i);
-        if (!m) return false;
-        return !['status', 'read_screen', 'screenshot', 'wait', 'scroll_down', 'scroll_up', 'scroll_left', 'scroll_right'].includes(
-          m[1].trim().toLowerCase()
-        );
-      });
-      const looksLikeTapRequest = /(?:اضغط|دوس|انقر|اكبس|كليك|اختار|فعل|بدل|حول|داكن|فاتح|مظهر|ليلي|نهاري|شغل|افتح|طق|فيديو|مقطع|شورت|ريل|زر|\btap\b|\bclick\b|\bpress\b|\bplay\b)/i.test(
-        normalizedPrompt
-      );
-      const isPureQuestion = /^[؟?]|\b(?:ما هو|ما هي|وش هو|وش هي|ليش|لماذا|كيف|اشرح)\b/i.test(normalizedPrompt) && !looksLikeTapRequest;
-
-      if (
-        deviceActions.length === 0 &&
-        droppedUnverifiedTapActions.size === 0 &&
-        validLiveFrame &&
-        !isPureQuestion &&
-        !prevAlreadySucceededAnyNonReadOnly &&
-        (looksLikeTapRequest || skydiveBlockedLeavingAction) &&
-        !abortCtrl.signal.aborted
-      ) {
-        const g = await groundTargetVisually(effectivePrompt, 0.35);
-        if (g.found && g.xNorm !== undefined && g.yNorm !== undefined) {
-          const label = g.matchedLabel || 'العنصر المطلوب';
-          deviceActions.push({
-            action: 'tap',
-            xNorm: g.xNorm,
-            yNorm: g.yNorm,
-            text: label,
-            needsZoomRefine: g.needsZoomRefine === true,
-            groundSource: 'vision',
-            ...(g.boxW && g.boxW > 0 ? { boxW: g.boxW } : {}),
-            ...(g.boxH && g.boxH > 0 ? { boxH: g.boxH } : {}),
-          });
-          finalReply = `أضغط الآن على «${label}».`;
-        } else if (skydiveBlockedLeavingAction) {
-          finalReply = 'ما لقيت هذا العنصر في الشاشة الحالية.';
-        }
+      // Literal obedience: NEVER invent a blind low-confidence rescue tap when the model didn't propose one
+      // or when an unrequested/out-of-scope action was blocked!
+      if (deviceActions.length === 0 && skydiveBlockedLeavingAction) {
+        finalReply = 'لم أنفّذ أي إجراء خارج ما طلبته صراحةً.';
       }
 
       // Filter already-succeeded duplicates in this same Skydive turn
@@ -4644,19 +4624,22 @@ async function createApp() {
         }
       }
 
-      // Strict single-action lock: keep ONLY ONE action when prompt is not explicitly multi-step!
-      const hasMultiStepConnector =
-        /(?:\s(?:ثم|بعدين|بعدها|وبعدين|وبعدها)\s|\sو(?:اضغط|اضغطي|اكتب|اكتبي|ابحث|ابحثي|دوس|دوسي|شغل|شغلي|مرر|مرري|اسحب|اسحبي|اختار|اختاري|ادخل|ادخلي|ارسل|ارسلي)|\b(?:then|and then|and tap|and click|and type|and search|and press)\b)/i.test(
-          effectivePrompt
+      // Hard literal-obedience filter: strip ANY action outside what the user literally requested
+      const literalCheck = filterLiteralSkydiveActions(effectivePrompt, deviceActions);
+      if (literalCheck.blocked.length > 0) {
+        console.log(
+          `[Skydive-LiteralGuard] blocked=${literalCheck.blocked.map((b) => `${b.action}:${b.reason}`).join(',')}`
         );
-      const isSearchPrompt = /(?:ابحث|دور|فتش|\bsearch\b)/i.test(normalizedPrompt);
-      if (deviceActions.length > 1 && (!hasMultiStepConnector || exactSingleIntent)) {
-        const matchIdx = exactSingleIntent
-          ? deviceActions.findIndex((a) => doesActionFulfillSingleIntent(exactSingleIntent, String(a.action || '')))
-          : deviceActions.findIndex((a) => !['wait', 'status', 'read_screen', 'screenshot'].includes(String(a.action || '').toLowerCase()));
-        const singleAct = deviceActions[matchIdx >= 0 ? matchIdx : 0];
-        deviceActions.splice(0, deviceActions.length, singleAct);
+        deviceActions.splice(0, deviceActions.length, ...literalCheck.allowed);
+        if (deviceActions.length === 0) {
+          finalReply = isNonActionOrNegated
+            ? 'حاضر، لم أنفّذ أي إجراء على الشاشة.'
+            : 'لم أنفّذ أي خطوة خارج ما طلبته بالضبط.';
+        }
       }
+
+      const hasMultiStepConnector = hasExplicitMultiStepConnector(effectivePrompt);
+      const isSearchPrompt = /(?:ابحث|دور|فتش|\bsearch\b)/i.test(normalizedPrompt);
 
       const proposedFulfillsSingleIntent =
         exactSingleIntent !== null &&

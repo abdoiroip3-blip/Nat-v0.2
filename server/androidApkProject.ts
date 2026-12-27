@@ -746,28 +746,23 @@ class NawaAccessibilityService : AccessibilityService() {
                 }
                 "launch_app" -> {
                     val appName = cmd.optString("text", "").ifBlank { cmd.optString("packageName", "") }
-                    val launchedLabel = openAppVisuallyNow(appName)
+                    val launchedLabel = launchAppByQuery(appName)
                     ok = launchedLabel != null
-                    resultMsg = if (ok) "opened visually $launchedLabel" else "app not found: $appName"
+                    resultMsg = if (ok) "launched $launchedLabel" else "app not found: $appName"
                 }
                 "launch" -> {
-                    val pkg = cmd.optString("packageName", "")
-                    val labelHint = cmd.optString("text", "")
-                    val openedLabel = openAppVisuallyNow(labelHint.ifBlank { pkg })
-                    if (openedLabel != null) {
+                    val pkg = cmd.optString("packageName", "").trim()
+                    val labelHint = cmd.optString("text", "").trim()
+                    val launchIntent = if (pkg.isNotEmpty()) packageManager.getLaunchIntentForPackage(pkg) else null
+                    if (launchIntent != null) {
+                        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        startActivity(launchIntent)
                         ok = true
-                        resultMsg = "opened visually $openedLabel"
+                        resultMsg = "launched $pkg"
                     } else {
-                        val launchIntent = packageManager.getLaunchIntentForPackage(pkg)
-                        if (launchIntent != null) {
-                            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            startActivity(launchIntent)
-                            ok = true
-                            resultMsg = "launched $pkg"
-                        } else {
-                            ok = false
-                            resultMsg = "package not installed: $pkg"
-                        }
+                        val launchedLabel = if (labelHint.isNotEmpty()) launchAppByQuery(labelHint) else null
+                        ok = launchedLabel != null
+                        resultMsg = if (ok) "launched $launchedLabel" else "package not installed: \${pkg.ifEmpty { labelHint }}"
                     }
                 }
                 "open_url" -> {
@@ -3416,7 +3411,6 @@ class NawaOverlayService : Service() {
         NawaVisualCursor.warmUp(this)
         updateLiveStreamBadge()
         mainHandler.postDelayed({ maybeRequestLiveProjectionOnce() }, 450L)
-        maybeSendProactiveGreeting()
     }
 
     private fun maybeRequestLiveProjectionOnce() {
@@ -4561,30 +4555,32 @@ class NawaOverlayService : Service() {
         }
     }
 
+    private fun isNegatedCommand(rawPrompt: String): Boolean {
+        val p = normArabic(rawPrompt)
+        if (p.isEmpty()) return true
+        return Regex("^(?:لا|مش|مو|ما|بدون|ممنوع)\\\\s+(?:تضغط|تضغطي|تدوس|تدوسي|تنقر|تنقري|تكبس|تكبسي|تفتح|تفتحي|تشغل|تشغلي|تبحث|تبحثي|تدور|تدوري|تنزل|تنزلي|تطلع|تطلعي|تمرر|تمرري|تسحب|تسحبي|تكتب|تكتبي|ترسل|ترسلي|تحذف|تحذفي|تثبت|تثبتي|تحدث|تحدثي|تقفل|تقفلي|ترجع|ترجعي|تسوي|تعمل|تروح|تروحي)").containsMatchIn(p) ||
+            Regex("^(?:do\\\\s+not|don't|dont|never)\\\\s+(?:tap|click|press|open|launch|search|scroll|swipe|type|send|delete|install|update|lock)", RegexOption.IGNORE_CASE).containsMatchIn(p)
+    }
+
+    private fun isSearchPromptLocal(rawPrompt: String): Boolean {
+        val p = normArabic(rawPrompt)
+        if (isNegatedCommand(rawPrompt)) return false
+        val hasSearch = Regex("(?:^|\\\\s)(?:ابحث|ابحثي|دور|دوري|دورلي|فتش|فتشي|search)(?:\\\\s|$)", RegexOption.IGNORE_CASE).containsMatchIn(p)
+        val justTapSearchIcon = Regex("(?:اضغط|اضغطي|افتح|افتحي|دوس|دوسي|انقر|انقري|اكبس|اكبسي)\\\\s+(?:على\\\\s+|علي\\\\s+)?(?:زر\\\\s+|ايقونه\\\\s+|علامه\\\\s+)?(?:ال)?بحث").containsMatchIn(p) &&
+            !Regex("(?:عن|for)\\\\s+\\\\S+").containsMatchIn(p)
+        return hasSearch && !justTapSearchIcon
+    }
+
     private fun isMultiStepPrompt(rawPrompt: String): Boolean {
+        if (isNegatedCommand(rawPrompt)) return false
         val p = normArabic(rawPrompt)
         val hasConnector = p.contains(" ثم ") || p.contains(" وبعدين ") || p.contains(" وبعدها ") ||
             p.contains(" بعدها ") || p.contains(" بعدين ") ||
             Regex("\\\\sو(?:اضغط|اضغطي|اكتب|اكتبي|ابحث|ابحثي|دوس|دوسي|شغل|شغلي|افتح|افتحي|مرر|مرري|اسحب|اسحبي|انزل|انزلي|اطلع|اطلعي|اختار|اختاري|ادخل|ادخلي|ارسل|ارسلي)").containsMatchIn(p) ||
             Regex("\\\\b(then|and then|and tap|and click|and type|and search|and press|and open)\\\\b", RegexOption.IGNORE_CASE).containsMatchIn(rawPrompt)
         if (hasConnector) return true
-        // Single requests mentioning BOTH an app and an in-app verb (e.g. "في يوتيوب اضغطي على البحث")
-        val hasActionVerb = p.contains("اضغط") || p.contains("دوس") || p.contains("اكتب") ||
-            p.contains("ابحث") || p.contains("دور") || p.contains("فتش") ||
-            p.contains("انقر") || p.contains("اكبس") || p.contains("شغل")
-        val isSearchAction = p.contains("ابحث") || p.contains("دور") || p.contains("فتش") ||
-            Regex("\\\\bsearch\\\\b", RegexOption.IGNORE_CASE).containsMatchIn(rawPrompt)
-        if (isSearchAction) return true
-        val mentionsApp = p.contains("يوتيوب") || p.contains("متصفح") || p.contains("كروم") ||
-            p.contains("بلاي") || p.contains("واتس") || p.contains("تلي") || p.contains("انستا") ||
-            p.contains("تيك") || p.contains("فيس") || p.contains("ببجي") || p.contains("روبلوكس") ||
-            p.contains("كاميرا") || p.contains("معرض") || p.contains("صور") || p.contains("اعدادات") ||
-            p.contains("ضبط") || p.contains("منبه") || p.contains("ساعه") || p.contains("ملفات") ||
-            p.contains("خرائط") || p.contains("ملاحظات") || p.contains("رسائل") || p.contains("اتصال") ||
-            p.contains("هاتف") || p.contains("متجر") || p.contains("جوجل") || p.contains("قوقل") ||
-            p.contains("سبوتيفاي") || p.contains("ديسكورد") || p.contains("سناب") || p.contains("تويتر") ||
-            p.contains("اللعبه") || p.contains("تطبيق")
-        return hasActionVerb && mentionsApp
+        val isPackageWorkflow = Regex("(?:^|\\\\s)(?:حدث|تحديث|ثبت|تثبيت|الغاء\\\\s*تثبيت|حمل|نزل\\\\s+(?:تطبيق|لعبه|البرنامج|برنامج|ملف)|install|update|uninstall)(?:\\\\s|$)", RegexOption.IGNORE_CASE).containsMatchIn(p)
+        return isPackageWorkflow
     }
 
     private fun <T> runWithOverlayHidden(settleBeforeMs: Long = 160L, block: () -> T): T {
@@ -4731,7 +4727,13 @@ class NawaOverlayService : Service() {
         }
         worker.execute {
             var multiStepHint = isMultiStepPrompt(prompt)
-            val maxSteps = if (multiStepHint) 10 else 3
+            val isSearchHint = isSearchPromptLocal(prompt)
+            val maxSteps = when {
+                isNegatedCommand(prompt) -> 1
+                multiStepHint -> 8
+                isSearchHint -> 3
+                else -> 1
+            }
             val executedLog = mutableListOf<String>()
             val executedSuccessSignatures = mutableSetOf<String>()
             var consecutiveFailures = 0
@@ -4888,14 +4890,7 @@ class NawaOverlayService : Service() {
                     }
 
                     if (code !in 200..299) {
-                        if (step == 1) {
-                            val localFallback = tryExecuteDirectDeviceCommand(activePrompt)
-                            if (localFallback != null) {
-                                anyActionExecutedOverall = true
-                                finalReply = localFallback
-                                break
-                            }
-                        }
+                        // Literal obedience: NEVER guess an offline heuristic action on server error!
                         finalReply = json.optString("error", "تعذر الاتصال بخادم نواة (HTTP $code).")
                         break
                     }
@@ -5060,9 +5055,9 @@ class NawaOverlayService : Service() {
                     if (fulfilledExactIntent && !stepNeedsSearchSubmit) {
                         break
                     }
-                    // Strict stop-on-success: when the server marks done and an action already executed,
-                    // STOP immediately unless a search box still needs its Enter/Search button tapped!
-                    if (serverDone && anyActionExecutedOverall && !stepNeedsSearchSubmit && !(multiStepHint && step == 1 && stepChangedApp)) {
+                    // Strict stop-on-success: respect the server's skydiveDone strictly!
+                    // NEVER force extra steps after the requested action is done.
+                    if (serverDone && anyActionExecutedOverall && !stepNeedsSearchSubmit) {
                         break
                     }
                     if (stepNeedsVerifyRetry && step < maxSteps && selfCorrectionsUsed < 1 && (stepNeedsSearchSubmit || !serverDone)) {
@@ -5071,7 +5066,7 @@ class NawaOverlayService : Service() {
                         try { Thread.sleep(settleRetry) } catch (_: Throwable) {}
                         continue
                     }
-                    val canVisualRetry = multiStepHint && step < maxSteps && visualRetriesUsed < 1 && stepExecutedCount == 0 && !cancelLoop.get() &&
+                    val canVisualRetry = (multiStepHint || isSearchHint) && step < maxSteps && visualRetriesUsed < 1 && stepExecutedCount == 0 && !cancelLoop.get() &&
                         !anyActionExecutedOverall &&
                         executedLog.any {
                             it.contains("search(") || it.contains("text(")
@@ -5081,11 +5076,11 @@ class NawaOverlayService : Service() {
                     }
                     if (stepExecutedCount == 0 && !canVisualRetry) break
                     // Stop cleanly the moment the server says the task is DONE!
-                    if (serverDone && !stepNeedsSearchSubmit && !canVisualRetry && !(multiStepHint && step == 1 && stepChangedApp)) break
+                    if (serverDone && !stepNeedsSearchSubmit && !canVisualRetry) break
                     val pureScrollOnly = (npCheck.contains("انزل") || npCheck.contains("مرر") || npCheck.contains("اسحب") || npCheck.contains("اطلع") || npCheck.contains("لليمين") || npCheck.contains("لليسار")) &&
                         !npCheck.contains("اضغط") && !npCheck.contains("دوس") && !npCheck.contains("انقر") && !npCheck.contains("اكبس") && !npCheck.contains("ابحث") && !npCheck.contains("افتح") && !npCheck.contains("شغل")
                     val shouldContinueAfterScroll = multiStepHint && stepDidScroll && !pureScrollOnly && !serverDone
-                    if (!canVisualRetry && !shouldContinueAfterScroll && serverDone && !(multiStepHint && step == 1 && stepChangedApp)) break
+                    if (!canVisualRetry && !shouldContinueAfterScroll && serverDone) break
                     if (step >= maxSteps) break
 
                     // Wait for the new app/screen to settle before Nawa takes the next closed-loop screenshot
@@ -5102,18 +5097,6 @@ class NawaOverlayService : Service() {
                 }
                 speakIfEnabled(displayReply)
             } catch (_: Throwable) {
-                if (!anyActionExecutedOverall && !cancelLoop.get()) {
-                    val localFallback = tryExecuteDirectDeviceCommand(prompt)
-                    if (localFallback != null) {
-                        appendHistoryTurn(prompt, localFallback)
-                        mainHandler.post {
-                            replyView?.text = localFallback
-                            scrollReplyToBottom()
-                        }
-                        speakIfEnabled(localFallback)
-                        return@execute
-                    }
-                }
                 mainHandler.post {
                     replyView?.text = if (finalReply.isNotBlank()) finalReply else "تعذر الاتصال بخادم نواة حالياً."
                     scrollReplyToBottom()
@@ -5234,8 +5217,9 @@ class NawaOverlayService : Service() {
     }
 
     private fun userExplicitlyAskedToLeaveCurrentApp(rawPrompt: String): Boolean {
+        if (isNegatedCommand(rawPrompt)) return false
         val p = normArabic(rawPrompt)
-        val hasLeaveVerb = Regex("(?:افتحي|افتح|شغلي|شغل|ادخلي|ادخل|وديني|روح|روحي|انتقلي|انتقل|حطي|حط|اظهري|اظهر|وريني|طلعي|طلع|ثبتي|ثبت|حملي|حمل|نزلي|نزل|حدثي|حدث|الغاء تثبيت|احذفي|احذف|الاعدادات|اعدادات|الضبط|درج التطبيقات|قائمه التطبيقات|الشاشه الرئيسيه|الرئيسيه|المتصفح|متصفح|كروم|فايرفوكس|الويب|رابط|https?://|\\\\bopen\\\\b|\\\\blaunch\\\\b|\\\\binstall\\\\b|\\\\buninstall\\\\b|\\\\bsettings\\\\b|\\\\bbrowser\\\\b|\\\\bchrome\\\\b|\\\\bhome\\\\b|\\\\bswitch\\\\b)").containsMatchIn(p)
+        val hasLeaveVerb = Regex("(?:افتحي|افتح|شغلي|شغل|ادخلي|ادخل|وديني|روح|روحي|انتقلي|انتقل|حطي|حط|اظهري|اظهر|وريني|طلعي|طلع|ثبتي|ثبت|حملي|حمل|نزلي|نزل|حدثي|حدث|الغاء تثبيت|احذفي|احذف|الاعدادات|اعدادات|الضبط|درج التطبيقات|قائمه التطبيقات|الشاشه الرئيسيه|الرئيسيه|المتصفح|متصفح|كروم|فايرفوكس|الويب|https?://|\\\\bopen\\\\b|\\\\blaunch\\\\b|\\\\binstall\\\\b|\\\\buninstall\\\\b|\\\\bsettings\\\\b|\\\\bbrowser\\\\b|\\\\bchrome\\\\b|\\\\bhome\\\\b|\\\\bswitch\\\\b)").containsMatchIn(p)
         if (!hasLeaveVerb) return false
         val isInAppOpen = Regex("(?:افتحي?|افتح|شغلي?|شغل)\\\\s+(?:ال)?(?:ملف|فيديو|مقطع|صوره|قائمه|خيار|زر|تبويب|اعداد|التعليقات|الوصف|اول|ثاني|ثالث|هذا|هذه)").containsMatchIn(p)
         val namesSystemApp = Regex("(?:كاميرا|معرض|استوديو|صور|اعدادات|ضبط|منبه|ساعه|ملفات|حاسبه|هاتف|اتصال|رسائل|متجر|بلاي|متصفح|كروم|يوتيوب|واتس|انستا|تيك|تليجرام|تلجرام|سناب|تويتر|فيس|سبوتيفاي|ديسكورد|خرائط|جوجل|قوقل|ملاحظات|http)").containsMatchIn(p)
@@ -5332,11 +5316,14 @@ class NawaOverlayService : Service() {
         val wantsApp = userExplicitlyWantsNativeApp(userPrompt)
         // IRONCLAD Android-side stay-on-screen firewall: NEVER open browser / Play Store / another app
         // when the user is inside a real app and did NOT explicitly ask to leave it!
+        if (isNegatedCommand(userPrompt)) {
+            return false
+        }
         val appLeavingActions = setOf(
             "launch", "launch_app", "open_app_drawer", "open_browser",
             "open_url", "open_settings", "quick_settings", "lock_screen", "uninstall", "app_info"
         )
-        if (action in appLeavingActions && a11y != null && isRealActiveAppPackage(a11y.getCurrentAppPackage()) && !userExplicitlyAskedToLeaveCurrentApp(userPrompt)) {
+        if (action in appLeavingActions && !userExplicitlyAskedToLeaveCurrentApp(userPrompt)) {
             return false
         }
         return try {
@@ -5373,14 +5360,7 @@ class NawaOverlayService : Service() {
                             return true
                         }
                     }
-                    // 3. Visual fallback ONLY if no installed package matched
-                    if (a11y != null && targetName.isNotEmpty()) {
-                        collapseDrawer()
-                        val opened = runWithOverlayHidden(160L) { a11y.openAppVisuallyNow(targetName) }
-                        if (opened != null) {
-                            return true
-                        }
-                    }
+                    // Literal obedience: NEVER swipe through folders or open App Drawer behind the user's back!
                     false
                 }
                 "launch_app" -> {
@@ -5413,14 +5393,7 @@ class NawaOverlayService : Service() {
                             return true
                         }
                     }
-                    // 3. Visual fallback ONLY if direct lookup couldn't match
-                    if (a11y != null && name.isNotEmpty()) {
-                        collapseDrawer()
-                        val opened = runWithOverlayHidden(160L) { a11y.openAppVisuallyNow(name) }
-                        if (opened != null) {
-                            return true
-                        }
-                    }
+                    // Literal obedience: do NOT browse folders/app drawer if app is not installed
                     false
                 }
                 "open_app_drawer" -> {
@@ -5592,9 +5565,6 @@ class NawaOverlayService : Service() {
                                 true
                             } else if (fx >= 0f && fy >= 0f) {
                                 a11y.performTapNow(fx, fy, txt.ifBlank { "ضغط" })
-                            } else if (txt.isNotEmpty() && a11y.isCurrentlyOnLauncher()) {
-                                // App may live inside a Home Screen folder or App Drawer!
-                                a11y.openAppVisuallyNow(txt) != null
                             } else {
                                 false
                             }
@@ -5608,45 +5578,29 @@ class NawaOverlayService : Service() {
                 }
                 "search" -> {
                     val q = act.optString("text", act.optString("query", "")).trim()
-                    val curPkg = a11y?.getCurrentAppPackage().orEmpty()
                     val np = normArabic(userPrompt)
                     val explicitInPlay = np.contains("في بلاي") || np.contains("في متجر") || np.contains("في المتجر") || np.contains("ببلاي") || np.contains("بالمتجر")
                     val explicitInYoutube = np.contains("في يوتيوب") || np.contains("في اليوتيوب") || np.contains("علي يوتيوب") || np.contains("على يوتيوب") || np.contains("باليوتيوب")
                     val explicitInBrowser = np.contains("في المتصفح") || np.contains("في متصفح") || np.contains("في كروم") || np.contains("في جوجل") || np.contains("في قوقل") || np.contains("بالويب")
                     if (q.isNotEmpty()) {
-                        // When Accessibility is active inside ANY app (Play Store, YouTube, browser, games),
-                        // NEVER hijack into opening a URL if the search box isn't open yet!
-                        // Returning false triggers visual retry so Nawa taps the search icon on screen with the cursor first!
-                        if (explicitInPlay || (curPkg == "com.android.vending" && !explicitInYoutube && !explicitInBrowser)) {
-                            if (a11y != null) {
-                                runWithOverlayHidden(140L) { a11y.searchInScreenNow(q) }
-                            } else {
-                                collapseDrawer()
-                                val marketUrl = "market://search?q=\${URLEncoder.encode(q, "UTF-8")}"
-                                openInSpecificApp("com.android.vending", marketUrl) || openBrowserDirect("https://play.google.com/store/search?q=\${URLEncoder.encode(q, "UTF-8")}&c=apps")
-                            }
-                        } else if (explicitInYoutube || (curPkg == "com.google.android.youtube" && !explicitInBrowser)) {
-                            if (a11y != null) {
-                                runWithOverlayHidden(140L) { a11y.searchInScreenNow(q) }
-                            } else {
-                                collapseDrawer()
-                                val ytUrl = "https://www.youtube.com/results?search_query=\${URLEncoder.encode(q, "UTF-8")}"
-                                openInSpecificApp("com.google.android.youtube", ytUrl) || openBrowserOnly(ytUrl)
-                            }
-                        } else if (explicitInBrowser || isBrowserPackage(curPkg)) {
-                            if (a11y != null) {
-                                runWithOverlayHidden(140L) { a11y.searchInScreenNow(q) }
-                            } else {
-                                collapseDrawer()
-                                val gUrl = "https://www.google.com/search?q=\${URLEncoder.encode(q, "UTF-8")}"
-                                openBrowserOnly(gUrl)
-                            }
-                        } else if (a11y != null && isRealActiveAppPackage(curPkg)) {
+                        // Literal obedience: stay strictly inside the current screen when Accessibility is enabled.
+                        // Only launch an external search URL if Accessibility is off AND the user explicitly named that app/browser.
+                        if (a11y != null) {
                             runWithOverlayHidden(140L) { a11y.searchInScreenNow(q) }
-                        } else {
+                        } else if (explicitInPlay) {
+                            collapseDrawer()
+                            val marketUrl = "market://search?q=\${URLEncoder.encode(q, "UTF-8")}"
+                            openInSpecificApp("com.android.vending", marketUrl)
+                        } else if (explicitInYoutube) {
+                            collapseDrawer()
+                            val ytUrl = "https://www.youtube.com/results?search_query=\${URLEncoder.encode(q, "UTF-8")}"
+                            openInSpecificApp("com.google.android.youtube", ytUrl)
+                        } else if (explicitInBrowser) {
                             collapseDrawer()
                             val gUrl = "https://www.google.com/search?q=\${URLEncoder.encode(q, "UTF-8")}"
                             openBrowserOnly(gUrl)
+                        } else {
+                            false
                         }
                     } else false
                 }

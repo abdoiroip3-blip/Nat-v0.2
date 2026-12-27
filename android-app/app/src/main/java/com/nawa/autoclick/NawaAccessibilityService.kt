@@ -269,28 +269,23 @@ class NawaAccessibilityService : AccessibilityService() {
                 }
                 "launch_app" -> {
                     val appName = cmd.optString("text", "").ifBlank { cmd.optString("packageName", "") }
-                    val launchedLabel = openAppVisuallyNow(appName)
+                    val launchedLabel = launchAppByQuery(appName)
                     ok = launchedLabel != null
-                    resultMsg = if (ok) "opened visually $launchedLabel" else "app not found: $appName"
+                    resultMsg = if (ok) "launched $launchedLabel" else "app not found: $appName"
                 }
                 "launch" -> {
-                    val pkg = cmd.optString("packageName", "")
-                    val labelHint = cmd.optString("text", "")
-                    val openedLabel = openAppVisuallyNow(labelHint.ifBlank { pkg })
-                    if (openedLabel != null) {
+                    val pkg = cmd.optString("packageName", "").trim()
+                    val labelHint = cmd.optString("text", "").trim()
+                    val launchIntent = if (pkg.isNotEmpty()) packageManager.getLaunchIntentForPackage(pkg) else null
+                    if (launchIntent != null) {
+                        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        startActivity(launchIntent)
                         ok = true
-                        resultMsg = "opened visually $openedLabel"
+                        resultMsg = "launched $pkg"
                     } else {
-                        val launchIntent = packageManager.getLaunchIntentForPackage(pkg)
-                        if (launchIntent != null) {
-                            launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                            startActivity(launchIntent)
-                            ok = true
-                            resultMsg = "launched $pkg"
-                        } else {
-                            ok = false
-                            resultMsg = "package not installed: $pkg"
-                        }
+                        val launchedLabel = if (labelHint.isNotEmpty()) launchAppByQuery(labelHint) else null
+                        ok = launchedLabel != null
+                        resultMsg = if (ok) "launched $launchedLabel" else "package not installed: ${pkg.ifEmpty { labelHint }}"
                     }
                 }
                 "open_url" -> {

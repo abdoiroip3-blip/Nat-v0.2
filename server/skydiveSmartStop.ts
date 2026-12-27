@@ -317,6 +317,257 @@ export function evaluateAutonomousStop(params: {
   return { stop: false, reason: 'continue' };
 }
 
+export function isNegatedOrNonActionPrompt(rawPrompt: string): boolean {
+  const p = normalizeArabicShort(rawPrompt);
+  if (!p) return true;
+
+  // Stop/cancel commands must never trigger screen actions
+  if (/^(?:توقف|توقفي|قف|قفي|اقف|وقف|وقفي|خلاص|بس|الغاء|الغي|لا\s+تعمل\s+شيء|لا\s+تسوي\s+شي|stop|cancel|halt)$/i.test(p)) {
+    return true;
+  }
+
+  // Direct negation before an action verb (e.g. "لا تضغط", "لا تفتح يوتيوب", "don't tap")
+  if (
+    /^(?:لا|مش|مو|ما|بدون|ممنوع)\s+(?:تضغط|تضغطي|تدوس|تدوسي|تنقر|تنقري|تكبس|تكبسي|تفتح|تفتحي|تشغل|تشغلي|تبحث|تبحثي|تدور|تدوري|تنزل|تنزلي|تطلع|تطلعي|تمرر|تمرري|تسحب|تسحبي|تكتب|تكتبي|ترسل|ترسلي|تحذف|تحذفي|تثبت|تثبتي|تحدث|تحدثي|تقفل|تقفلي|ترجع|ترجعي|تسوي|تعمل|تروح|تروحي)/i.test(
+      p
+    ) ||
+    /^(?:do\s+not|don't|dont|never)\s+(?:tap|click|press|open|launch|search|scroll|swipe|type|send|delete|install|update|lock)/i.test(
+      p
+    )
+  ) {
+    return true;
+  }
+
+  // Pure informational questions without an explicit command
+  const hasQuestionCue =
+    /[؟?]/.test(rawPrompt.trim()) ||
+    /^(?:ما\s+هو|ما\s+هي|ماذا|وش\b|ايش|ليش|لماذا|كيف|هل\s+تستطيع|هل\s+تقدر|اشرح|وضح|what\s+is|why\s+|how\s+to|explain\s+)/i.test(
+      p
+    );
+  const hasDirectImperative =
+    /(?:^|\s)(?:اضغط|اضغطي|دوس|دوسي|انقر|انقري|اكبس|اكبسي|افتح|افتحي|شغل|شغلي|ابحث|ابحثي|انزل|انزلي|اطلع|اطلعي|مرر|مرري|اسحب|اسحبي|اكتب|اكتبي|ارجع|ارجعي|اقفل|اقفلي|ارسل|ارسلي|tap|click|press|open|launch|search|scroll|swipe|type)(?:\s|$)/i.test(
+      p
+    );
+  if (hasQuestionCue && !hasDirectImperative) {
+    return true;
+  }
+
+  return false;
+}
+
+export function hasExplicitMultiStepConnector(rawPrompt: string): boolean {
+  const p = normalizeArabicShort(rawPrompt);
+  if (!p) return false;
+  return /(?:\s(?:ثم|بعدين|بعدها|وبعدين|وبعدها|بعد\s+ذلك)\s|\sو(?:اضغط|اضغطي|اكتب|اكتبي|ابحث|ابحثي|دوس|دوسي|شغل|شغلي|افتح|افتحي|مرر|مرري|اسحب|اسحبي|انزل|انزلي|اطلع|اطلعي|اختار|اختاري|ادخل|ادخلي|ارسل|ارسلي|فعل|فعلي|بدل|بدلي|احفظ|احفظي|انسخ|انسخي|اقفل|اقفلي|ارجع|ارجعي)|\b(?:then|and\s+then|and\s+tap|and\s+click|and\s+type|and\s+search|and\s+press|and\s+open|and\s+scroll|after\s+that)\b)/i.test(
+    p
+  );
+}
+
+const READ_ONLY_SET = new Set(['status', 'read_screen', 'screenshot', 'wait']);
+const TAP_ACTIONS = new Set(['tap', 'tap_text', 'double_tap', 'long_press']);
+const SCROLL_ACTIONS = new Set(['scroll_down', 'scroll_up', 'scroll_left', 'scroll_right', 'swipe']);
+const APP_OPEN_ACTIONS = new Set(['launch', 'launch_app']);
+const URL_BROWSER_ACTIONS = new Set(['open_browser', 'open_url']);
+const SYSTEM_NAV_ACTIONS = new Set(['key', 'lock_screen', 'open_settings', 'quick_settings', 'open_app_drawer']);
+const DESTRUCTIVE_PKG_ACTIONS = new Set(['uninstall', 'app_info']);
+const SUBMIT_ACTIONS = new Set(['submit', 'enter', 'search_key']);
+
+export interface LiteralFilterResult {
+  allowed: Array<Record<string, unknown>>;
+  blocked: Array<{ action: string; reason: string }>;
+}
+
+/**
+ * Hard literal-obedience gate for Skydive:
+ * Drops ANY action the user did not explicitly request (e.g. unasked scrolling,
+ * unasked app/browser launches, unasked search/submit, unasked typing, unasked
+ * system navigation, or extra chained actions on a single-step request).
+ */
+export function filterLiteralSkydiveActions(
+  rawPrompt: string,
+  actions: Array<Record<string, unknown>>
+): LiteralFilterResult {
+  const allowed: Array<Record<string, unknown>> = [];
+  const blocked: Array<{ action: string; reason: string }> = [];
+
+  if (!Array.isArray(actions) || actions.length === 0) {
+    return { allowed, blocked };
+  }
+
+  if (isNegatedOrNonActionPrompt(rawPrompt)) {
+    for (const act of actions) {
+      const name = normToken(act.action) || 'unknown';
+      blocked.push({ action: name, reason: 'negated_or_non_action_prompt' });
+    }
+    return { allowed, blocked };
+  }
+
+  const p = normalizeArabicShort(rawPrompt);
+
+  const explicitSearch = /(?:^|\s)(?:ابحث|ابحثي|دور|دوري|دورلي|فتش|فتشي|search|find)(?:\s|$)/i.test(p);
+  const justTapSearchIcon =
+    /(?:اضغط|اضغطي|افتح|افتحي|دوس|دوسي|انقر|انقري|اكبس|اكبسي)\s+(?:على\s+|علي\s+)?(?:زر\s+|ايقونه\s+|علامه\s+)?(?:ال)?بحث/.test(
+      p
+    ) && !/(?:عن|for)\s+\S+/.test(p);
+  const wantsSearch = explicitSearch && !justTapSearchIcon;
+
+  const wantsScroll =
+    /(?:^|\s)(?:انزل|انزلي|اطلع|اطلعي|مرر|مرري|اسحب|اسحبي|scroll|swipe|تحت|فوق|للاسفل|للاعلى|لليمين|لليسار|يمين|يسار)(?:\s|$)/i.test(
+      p
+    );
+  const wantsMultiStepPackageWorkflow =
+    /(?:^|\s)(?:حدث|تحديث|ثبت|تثبيت|الغاء\s*تثبيت|حمل|نزل\s+(?:تطبيق|لعبه|البرنامج|برنامج|ملف)|install|update|uninstall)(?:\s|$)/i.test(
+      p
+    );
+  const wantsType =
+    wantsSearch ||
+    /(?:^|\s)(?:اكتب|اكتبي|ادخل|ادخلي\s+نص|ارسل|ارسلي|رد|ردي|type|write|send)(?:\s|$)/i.test(p);
+  const wantsSubmit =
+    wantsSearch ||
+    /(?:^|\s)(?:ارسل|ارسلي|اضغط\s+(?:انتر|بحث|ارسال|تم|موافق)|انتر|send|submit|enter)(?:\s|$)/i.test(p);
+
+  const hasLaunchVerb =
+    /(?:^|\s)(?:افتح|افتحي|شغل|شغلي|ادخل|ادخلي|وديني|روح|روحي|انتقل|انتقلي|حولني|open|launch|switch)(?:\s|$)/i.test(
+      p
+    );
+  const isInAppOpenTarget =
+    /(?:افتح|افتحي|شغل|شغلي)\s+(?:ال)?(?:ملف|فيديو|مقطع|صوره|قائمه|خيار|زر|تبويب|اعداد|التعليقات|الوصف|اول|ثاني|ثالث|هذا|هذه|عدسه|ايقونه|بحث|شات|محادثه|رساله)/.test(
+      p
+    ) && !/(?:اعدادات|ضبط|كاميرا|معرض|استوديو|متجر|بلاي|متصفح|كروم|يوتيوب|واتس|انستا|تيك|تليجرام|تلجرام|تويتر|فيس|سناب|ديسكورد|سبوتيفاي|نتفليكس|خرائط|جيميل|ملفات|حاسبه|ساعه|منبه|هاتف|رسائل)/.test(p);
+
+  const mentionsBrowserOrUrl =
+    /(?:المتصفح|متصفح|كروم|فايرفوكس|بريف|اوبرا|ايدج|الويب|https?:\/\/|\b[a-z0-9-]+\.(?:com|net|org|io|app|dev|me|ai|co)\b|\b(?:browser|chrome|firefox|brave|safari|website)\b)/i.test(
+      rawPrompt
+    ) ||
+    (/(?:موقع|صفحه)\s+(?!هذا|هذه|هنا)/i.test(p) && hasLaunchVerb);
+
+  const wantsOpenApp = (hasLaunchVerb && !isInAppOpenTarget) || wantsMultiStepPackageWorkflow;
+  const wantsOpenUrl = mentionsBrowserOrUrl || wantsMultiStepPackageWorkflow;
+  const wantsSettings = /(?:^|\s)(?:الاعدادات|اعدادات|الضبط|settings)(?:\s|$)/i.test(p);
+  const wantsQuickSettings = /(?:الضبط\s*السريع|الاختصارات|ستاره\s*الاشعارات|quick\s*settings)/i.test(p);
+  const wantsAppDrawer = /(?:درج\s*التطبيقات|قائمه\s*التطبيقات|كل\s*التطبيقات|جميع\s*التطبيقات|app\s*drawer|all\s*apps)/i.test(p);
+  const wantsLockScreen = /(?:اقفل|اقفلي|قفل)\s+(?:ال)?شاشه|lock\s*screen/i.test(p);
+  const wantsSystemKey =
+    /(?:^|\s)(?:ارجع|ارجعي|رجوع|للخلف|الشاشه\s*الرئيسيه|الرئيسيه|الهوم|التطبيقات\s*المفتوحه|الحديثه|المهام|back|home|recents)(?:\s|$)/i.test(
+      p
+    );
+  const wantsUninstall = /(?:الغاء\s*تثبيت|الغي\s*تثبيت|احذف\s+(?:تطبيق|برنامج|لعبه)|امسح\s+(?:تطبيق|برنامج|لعبه)|uninstall)/i.test(p);
+  const wantsAppInfo = /(?:معلومات\s+(?:ال)?تطبيق|تفاصيل\s+(?:ال)?تطبيق|app\s*info)/i.test(p);
+
+  for (const rawAct of actions) {
+    const act = normToken(rawAct.action);
+    if (!act) continue;
+
+    if (READ_ONLY_SET.has(act)) {
+      allowed.push(rawAct);
+      continue;
+    }
+
+    if (SCROLL_ACTIONS.has(act) && !wantsScroll && !wantsMultiStepPackageWorkflow) {
+      blocked.push({ action: act, reason: 'unrequested_scroll' });
+      continue;
+    }
+
+    if (APP_OPEN_ACTIONS.has(act) && !wantsOpenApp) {
+      blocked.push({ action: act, reason: 'unrequested_app_launch' });
+      continue;
+    }
+
+    if (URL_BROWSER_ACTIONS.has(act) && !wantsOpenUrl) {
+      blocked.push({ action: act, reason: 'unrequested_browser_or_url' });
+      continue;
+    }
+
+    if (act === 'search' && !wantsSearch) {
+      blocked.push({ action: act, reason: 'unrequested_search' });
+      continue;
+    }
+
+    if (act === 'text' && !wantsType) {
+      blocked.push({ action: act, reason: 'unrequested_typing' });
+      continue;
+    }
+
+    if (SUBMIT_ACTIONS.has(act) && !wantsSubmit) {
+      blocked.push({ action: act, reason: 'unrequested_submit' });
+      continue;
+    }
+
+    if (act === 'open_settings' && !wantsSettings) {
+      blocked.push({ action: act, reason: 'unrequested_settings' });
+      continue;
+    }
+
+    if (act === 'quick_settings' && !wantsQuickSettings) {
+      blocked.push({ action: act, reason: 'unrequested_quick_settings' });
+      continue;
+    }
+
+    if (act === 'open_app_drawer' && !wantsAppDrawer) {
+      blocked.push({ action: act, reason: 'unrequested_app_drawer' });
+      continue;
+    }
+
+    if (act === 'lock_screen' && !wantsLockScreen) {
+      blocked.push({ action: act, reason: 'unrequested_lock_screen' });
+      continue;
+    }
+
+    if (act === 'key' && !wantsSystemKey) {
+      blocked.push({ action: act, reason: 'unrequested_system_key' });
+      continue;
+    }
+
+    if (act === 'uninstall' && !wantsUninstall) {
+      blocked.push({ action: act, reason: 'unrequested_uninstall' });
+      continue;
+    }
+
+    if (act === 'app_info' && !wantsAppInfo) {
+      blocked.push({ action: act, reason: 'unrequested_app_info' });
+      continue;
+    }
+
+    if (SYSTEM_NAV_ACTIONS.has(act) && act !== 'open_settings' && act !== 'quick_settings' && act !== 'open_app_drawer' && act !== 'lock_screen' && act !== 'key') {
+      blocked.push({ action: act, reason: 'unrequested_system_nav' });
+      continue;
+    }
+
+    if (DESTRUCTIVE_PKG_ACTIONS.has(act) && act !== 'uninstall' && act !== 'app_info') {
+      blocked.push({ action: act, reason: 'unrequested_pkg_action' });
+      continue;
+    }
+
+    // Check tap actions: never allow random tap if user explicitly only asked for a scroll/lock/back/home/open_settings
+    const exactSingle = detectSingleSkydiveIntent(rawPrompt);
+    if (TAP_ACTIONS.has(act) && (exactSingle === 'scroll' || exactSingle === 'nav')) {
+      blocked.push({ action: act, reason: 'unrequested_tap_for_non_tap_prompt' });
+      continue;
+    }
+
+    allowed.push(rawAct);
+  }
+
+  // Enforce strict single-action cap when prompt has no multi-step connector and isn't a search/package workflow
+  const multiAllowed = hasExplicitMultiStepConnector(rawPrompt) || wantsSearch || wantsMultiStepPackageWorkflow;
+  const exactIntent = detectSingleSkydiveIntent(rawPrompt);
+  if (allowed.length > 1 && (!multiAllowed || exactIntent !== null)) {
+    const matchIdx = exactIntent
+      ? allowed.findIndex((a) => doesActionFulfillSingleIntent(exactIntent, String(a.action || '')))
+      : allowed.findIndex((a) => !READ_ONLY_SET.has(normToken(a.action)));
+    const keepIdx = matchIdx >= 0 ? matchIdx : 0;
+    const kept = allowed[keepIdx];
+    for (let i = 0; i < allowed.length; i += 1) {
+      if (i !== keepIdx) {
+        blocked.push({ action: normToken(allowed[i].action) || 'unknown', reason: 'extra_unchained_action' });
+      }
+    }
+    return { allowed: [kept], blocked };
+  }
+
+  return { allowed, blocked };
+}
+
 export function buildStopReasonSummaryAr(reason: AutonomousStopReason): string {
   switch (reason) {
     case 'single_shot_completed':
@@ -336,15 +587,15 @@ export function buildStopReasonSummaryAr(reason: AutonomousStopReason): string {
 
 export function buildSkydiveSmartSystemRules(isSkydive: boolean): string {
   const baseRules = [
-    '### قاعدة الذكاء والتوقف الفوري في تنفيذ الأوامر (حاسمة جداً):',
-    '- فكّري بهدوء في الهدف المحدد الذي طلبه المستخدم فقط، ونفّذيه بأقل عدد ممكن من الخطوات الدقيقة.',
-    '- **توقفي فوراً بمجرد نجاح الخطوة المطلوبة على الشاشة**: لا تضغطي أزراراً إضافية، ولا تفتحي تطبيقاً آخر لم يُطلب، ولا تعيدي الضغط على زر نجح بالفعل، ولا تبدئي مهمة ثانية من تلقاء نفسك.',
-    '- إذا كان الطلب من خطوة واحدة (مثل فتح تطبيق أو موقع، الضغط على زر معيّن، الرجوع، التمرير مرة واحدة) ونفّذته الأداة بنجاح (`ok: true`)، توقفي عن استدعاء الأدوات مباشرة وأكدي للمستخدم في جملة قصيرة.',
-    '- إذا فشلت محاولة واحدة، اقرئي الشاشة وتأكدي من العنصر الصحيح قبل أي محاولة أخرى، ولا تكرري نفس الضغط الخاطئ أبداً.',
+    '### قاعدة التنفيذ الحرفي والتوقف الفوري (ملزمة 100%):',
+    '- **نفّذي كلام المستخدم بالحرف الواحد فقط — ولا تفعلي أي شيء لم يطلبه صراحةً!**',
+    '- يُمنع منعاً باتاً الاجتهاد أو التخمين أو تنفيذ خطوات "مفيدة" من تلقاء نفسك: لا تمرير غير مطلوب، لا فتح تطبيق أو متصفح أو رابط لم يُطلب، لا بحث غير مطلوب، لا كتابة غير مطلوبة، لا ضغط إضافي بعد تنفيذ الطلب، ولا اقتراح مهام تالية.',
+    '- **توقفي فوراً بمجرد نجاح ما طلبه المستخدم بالضبط**: إذا كان الطلب من خطوة واحدة ونفّذته الأداة بنجاح (`ok: true`)، توقفي عن استدعاء الأدوات مباشرة وأكدي ذلك في جملة واحدة قصيرة.',
+    '- إذا لم يكن العنصر المطلوب واضحاً على الشاشة، أو كان الأمر غامضاً أو منفياً (مثل «لا تضغط»)، **لا تنفّذي أي نقرة أو إجراء بديل** — توقفي وأخبري المستخدم بصدق.',
   ];
   if (isSkydive) {
     baseRules.push(
-      '- **أنتِ الآن داخل وضع سكاي دايف (القائمة العائمة فوق تطبيقات المستخدم)**: نفّذي الأمر بدقة وجراحية تامة، توقفي في اللحظة التي يتحقق فيها الهدف الصحيح، واجعلي ردكِ جملة واحدة واضحة ومختصرة جداً.'
+      '- **أنتِ الآن داخل وضع سكاي دايف (القائمة العائمة فوق تطبيقات المستخدم)**: نفّذي الأمر المطلوب حرفياً بدقة جراحية دون أي فعل قبله أو بعده، وتوقفي فوراً في اللحظة التي يتحقق فيها، واجعلي ردكِ جملة عربية واحدة مختصرة.'
     );
   }
   return baseRules.join('\n');
