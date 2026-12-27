@@ -124,6 +124,120 @@ export function isSingleStepAndroidGoal(rawPrompt: string): boolean {
   return singleStepPatterns.some((re) => re.test(text));
 }
 
+export type SingleSkydiveIntent = 'tap' | 'open' | 'tap_or_open' | 'scroll' | 'nav' | 'type';
+
+function normalizeArabicShort(raw: string): string {
+  return (raw || '')
+    .toLowerCase()
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/[\u064B-\u0652]/g, '')
+    .trim();
+}
+
+/**
+ * Identifies commands asking for ONE exact discrete action (e.g. "اضغطي على هذا الزر",
+ * "افتحي يوتيوب", "انزلي تحت") so Skydive executes ONLY that matching action and stops immediately.
+ * Returns null for searches, updates/installs, or multi-action requests (even without "ثم"/"و").
+ */
+export function detectSingleSkydiveIntent(rawPrompt: string): SingleSkydiveIntent | null {
+  const p = normalizeArabicShort(rawPrompt);
+  if (!p) return null;
+
+  // Explicit multi-step connectors => never restrict to a single action
+  if (
+    /(?:\s(?:ثم|بعدين|بعدها|وبعدين|وبعدها|بعد ذلك)\s|\sو(?:اضغط|اضغطي|اكتب|اكتبي|ابحث|ابحثي|دوس|دوسي|شغل|شغلي|افتح|افتحي|مرر|مرري|اسحب|اسحبي|انزل|انزلي|اطلع|اطلعي|اختار|اختاري|ادخل|ادخلي|ارسل|ارسلي|فعل|فعلي|بدل|بدلي)|\b(?:then|and then|and tap|and click|and type|and search|and press|and open|and scroll|after that)\b)/i.test(
+      p
+    )
+  ) {
+    return null;
+  }
+
+  // Inherently multi-step goals
+  if (
+    /(?:^|\s)(?:حدث|تحديث|ثبت|تثبيت|الغاء\s*تثبيت|حمل|العب|ارسل|اطلب|اشتر|install|update|uninstall|send\s+message)(?:\s|$)/i.test(
+      p
+    )
+  ) {
+    return null;
+  }
+
+  // Search for a query can require tapping search icon + typing + submitting
+  const hasSearchVerb = /(?:^|\s)(?:ابحث|ابحثي|دور|دوري|دورلي|فتش|فتشي|search)(?:\s|$)/i.test(p);
+  const justTapSearchIcon = /(?:اضغط|اضغطي|افتح|افتحي|دوس|دوسي|انقر|انقري|اكبس|اكبسي)\s+(?:على\s+|علي\s+)?(?:زر\s+|ايقونه\s+|علامه\s+)?(?:ال)?بحث/.test(
+    p
+  );
+  if (hasSearchVerb && !justTapSearchIcon) {
+    return null;
+  }
+
+  // Distinguish "نزل لتحت" (scroll) from "نزل تطبيق" (download)
+  if (/(?:^|\s)نزل\s+(?:تطبيق|لعبه|البرنامج|برنامج|ملف)/.test(p)) {
+    return null;
+  }
+
+  const matched: SingleSkydiveIntent[] = [];
+  if (
+    /(?:^|\s)(?:اضغط|اضغطي|دوس|دوسي|انقر|انقري|اكبس|اكبسي|كليك|اختار|اختاري|فعل|فعلي|بدل|بدلي|حول|حولي|عطل|عطلي|طق|طقي|tap|click|press)(?:\s|$)/i.test(
+      p
+    )
+  ) {
+    matched.push('tap');
+  }
+  if (/(?:^|\s)(?:افتح|افتحي|وديني|روح|روحي|ادخل|ادخلي|open|launch)(?:\s|$)/i.test(p)) {
+    matched.push('open');
+  }
+  if (/(?:^|\s)(?:شغل|شغلي|play)(?:\s|$)/i.test(p)) {
+    matched.push('tap_or_open');
+  }
+  if (/(?:^|\s)(?:انزل|انزلي|اطلع|اطلعي|مرر|مرري|اسحب|اسحبي|scroll|swipe)(?:\s|$)/i.test(p)) {
+    matched.push('scroll');
+  }
+  if (/(?:^|\s)(?:ارجع|ارجعي|رجوع|للخلف|الرئيسيه|الهوم|اقفل|back|home|lock)(?:\s|$)/i.test(p)) {
+    matched.push('nav');
+  }
+  if (/(?:^|\s)(?:اكتب|اكتبي|type)(?:\s|$)/i.test(p)) {
+    matched.push('type');
+  }
+
+  // If 2+ different action intents appear (even without "ثم"/"و"), treat as multi-step
+  if (matched.length !== 1) return null;
+  return matched[0];
+}
+
+export function doesActionFulfillSingleIntent(intent: SingleSkydiveIntent, actionName: string): boolean {
+  const act = (actionName || '').trim().toLowerCase();
+  if (!act) return false;
+  switch (intent) {
+    case 'tap':
+      return ['tap', 'tap_text', 'double_tap', 'long_press'].includes(act);
+    case 'open':
+    case 'tap_or_open':
+      return [
+        'launch',
+        'launch_app',
+        'open_browser',
+        'open_url',
+        'open_settings',
+        'quick_settings',
+        'open_app_drawer',
+        'tap',
+        'tap_text',
+        'double_tap',
+        'long_press',
+      ].includes(act);
+    case 'scroll':
+      return ['scroll_down', 'scroll_up', 'scroll_left', 'scroll_right', 'swipe'].includes(act);
+    case 'nav':
+      return ['key', 'lock_screen'].includes(act);
+    case 'type':
+      return ['text', 'search'].includes(act);
+    default:
+      return false;
+  }
+}
+
 export function evaluateAutonomousStop(params: {
   prompt: string;
   isSkydive: boolean;

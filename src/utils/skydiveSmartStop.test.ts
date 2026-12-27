@@ -119,3 +119,31 @@ test('buildSkydiveSmartSystemRules includes Skydive stop-immediately guidance', 
   assert.ok(rules.includes('توقفي فوراً'));
   assert.ok(rules.includes('سكاي دايف'));
 });
+
+test('detectSingleSkydiveIntent isolates exact single actions without breaking multi-step or search commands', async () => {
+  const mod = await import('../../server/skydiveSmartStop.ts');
+  assert.equal(mod.detectSingleSkydiveIntent('اضغطي على هذا الزر'), 'tap');
+  assert.equal(mod.detectSingleSkydiveIntent('اضغط على زر داكن'), 'tap');
+  assert.equal(mod.detectSingleSkydiveIntent('افتحي يوتيوب'), 'open');
+  assert.equal(mod.detectSingleSkydiveIntent('شغلي الكاميرا'), 'tap_or_open');
+  assert.equal(mod.detectSingleSkydiveIntent('انزلي تحت'), 'scroll');
+  assert.equal(mod.detectSingleSkydiveIntent('ارجعي للخلف'), 'nav');
+  assert.equal(mod.detectSingleSkydiveIntent('اكتبي مرحبا'), 'type');
+  assert.equal(mod.detectSingleSkydiveIntent('اضغطي على زر البحث'), 'tap');
+
+  // Multi-step and search requests must stay unrestricted (null)
+  assert.equal(mod.detectSingleSkydiveIntent('ابحثي عن قطة'), null);
+  assert.equal(mod.detectSingleSkydiveIntent('افتحي يوتيوب ابحثي عن قطة'), null);
+  assert.equal(mod.detectSingleSkydiveIntent('افتحي الإعدادات اضغطي على الواي فاي'), null);
+  assert.equal(mod.detectSingleSkydiveIntent('اضغطي على هذا الزر ثم انزلي'), null);
+  assert.equal(mod.detectSingleSkydiveIntent('حدثي تطبيق واتساب'), null);
+
+  // Matching rules
+  assert.equal(mod.doesActionFulfillSingleIntent('tap', 'tap'), true);
+  assert.equal(mod.doesActionFulfillSingleIntent('tap', 'scroll_down'), false);
+  assert.equal(mod.doesActionFulfillSingleIntent('tap', 'launch'), false);
+  assert.equal(mod.doesActionFulfillSingleIntent('open', 'launch'), true);
+  assert.equal(mod.doesActionFulfillSingleIntent('scroll', 'scroll_down'), true);
+  assert.equal(mod.doesActionFulfillSingleIntent('tap_or_open', 'launch'), true);
+  assert.equal(mod.doesActionFulfillSingleIntent('tap_or_open', 'tap'), true);
+});

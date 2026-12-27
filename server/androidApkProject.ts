@@ -4503,6 +4503,42 @@ class NawaOverlayService : Service() {
         return -1f
     }
 
+    private fun detectLocalSingleIntent(rawPrompt: String): String {
+        val p = normArabic(rawPrompt)
+        if (p.isEmpty()) return ""
+        val hasConnector = Regex("(?:\\\\s(?:ثم|بعدين|بعدها|وبعدين|وبعدها|بعد ذلك)\\\\s|\\\\sو(?:اضغط|اضغطي|اكتب|اكتبي|ابحث|ابحثي|دوس|دوسي|شغل|شغلي|افتح|افتحي|مرر|مرري|اسحب|اسحبي|انزل|انزلي|اطلع|اطلعي|اختار|اختاري|ادخل|ادخلي|ارسل|ارسلي|فعل|فعلي|بدل|بدلي)|\\\\b(?:then|and then|and tap|and click|and type|and search|and press|and open|and scroll|after that)\\\\b)", RegexOption.IGNORE_CASE).containsMatchIn(p)
+        if (hasConnector) return ""
+        val isMultiOnly = Regex("(?:^|\\\\s)(?:حدث|تحديث|ثبت|تثبيت|الغاء\\\\s*تثبيت|حمل|العب|ارسل|اطلب|اشتر|install|update|uninstall|send\\\\s+message)(?:\\\\s|$)", RegexOption.IGNORE_CASE).containsMatchIn(p)
+        if (isMultiOnly) return ""
+        val hasSearchVerb = Regex("(?:^|\\\\s)(?:ابحث|ابحثي|دور|دوري|دورلي|فتش|فتشي|search)(?:\\\\s|$)", RegexOption.IGNORE_CASE).containsMatchIn(p)
+        val justTapSearchIcon = Regex("(?:اضغط|اضغطي|افتح|افتحي|دوس|دوسي|انقر|انقري|اكبس|اكبسي)\\\\s+(?:على\\\\s+|علي\\\\s+)?(?:زر\\\\s+|ايقونه\\\\s+|علامه\\\\s+)?(?:ال)?بحث").containsMatchIn(p)
+        if (hasSearchVerb && !justTapSearchIcon) return ""
+        if (Regex("(?:^|\\\\s)نزل\\\\s+(?:تطبيق|لعبه|البرنامج|برنامج|ملف)").containsMatchIn(p)) return ""
+        val matched = mutableListOf<String>()
+        if (Regex("(?:^|\\\\s)(?:اضغط|اضغطي|دوس|دوسي|انقر|انقري|اكبس|اكبسي|كليك|اختار|اختاري|فعل|فعلي|بدل|بدلي|حول|حولي|عطل|عطلي|طق|طقي|tap|click|press)(?:\\\\s|$)", RegexOption.IGNORE_CASE).containsMatchIn(p)) matched.add("tap")
+        if (Regex("(?:^|\\\\s)(?:افتح|افتحي|وديني|روح|روحي|ادخل|ادخلي|open|launch)(?:\\\\s|$)", RegexOption.IGNORE_CASE).containsMatchIn(p)) matched.add("open")
+        if (Regex("(?:^|\\\\s)(?:شغل|شغلي|play)(?:\\\\s|$)", RegexOption.IGNORE_CASE).containsMatchIn(p)) matched.add("tap_or_open")
+        if (Regex("(?:^|\\\\s)(?:انزل|انزلي|اطلع|اطلعي|مرر|مرري|اسحب|اسحبي|scroll|swipe)(?:\\\\s|$)", RegexOption.IGNORE_CASE).containsMatchIn(p)) matched.add("scroll")
+        if (Regex("(?:^|\\\\s)(?:ارجع|ارجعي|رجوع|للخلف|الرئيسيه|الهوم|اقفل|back|home|lock)(?:\\\\s|$)", RegexOption.IGNORE_CASE).containsMatchIn(p)) matched.add("nav")
+        if (Regex("(?:^|\\\\s)(?:اكتب|اكتبي|type)(?:\\\\s|$)", RegexOption.IGNORE_CASE).containsMatchIn(p)) matched.add("type")
+        return if (matched.size == 1) matched[0] else ""
+    }
+
+    private fun doesActionFulfillIntent(intent: String, actionName: String): Boolean {
+        val act = actionName.trim().lowercase()
+        if (intent.isEmpty() || act.isEmpty()) return false
+        return when (intent) {
+            "tap" -> act == "tap" || act == "tap_text" || act == "double_tap" || act == "long_press"
+            "open", "tap_or_open" -> act == "launch" || act == "launch_app" || act == "open_browser" ||
+                act == "open_url" || act == "open_settings" || act == "quick_settings" ||
+                act == "open_app_drawer" || act == "tap" || act == "tap_text" || act == "double_tap" || act == "long_press"
+            "scroll" -> act == "scroll_down" || act == "scroll_up" || act == "scroll_left" || act == "scroll_right" || act == "swipe"
+            "nav" -> act == "key" || act == "lock_screen"
+            "type" -> act == "text" || act == "search"
+            else -> false
+        }
+    }
+
     private fun isMultiStepPrompt(rawPrompt: String): Boolean {
         val p = normArabic(rawPrompt)
         val hasConnector = p.contains(" ثم ") || p.contains(" وبعدين ") || p.contains(" وبعدها ") ||
@@ -4836,6 +4872,8 @@ class NawaOverlayService : Service() {
                     var stepDidScroll = false
                     var stepNeedsVerifyRetry = false
                     var stepNeedsSearchSubmit = false
+                    val exactSingleIntent = json.optString("exactSingleIntent", "").trim().ifEmpty { detectLocalSingleIntent(activePrompt) }
+                    var fulfilledExactIntent = false
                     val deviceActions = json.optJSONArray("deviceActions")
                     if (deviceActions != null && deviceActions.length() > 0) {
                         // True Skydive UX: auto-collapse big card to sleek corner pill so user watches the FULL screen unobstructed!
@@ -4899,6 +4937,10 @@ class NawaOverlayService : Service() {
                                 }
                                 if (actName == "launch" || actName == "launch_app" || actName == "open_browser" || actName == "open_url" || actName == "open_app_drawer" || actName == "open_settings") {
                                     stepChangedApp = true
+                                }
+                                if (exactSingleIntent.isNotEmpty() && !stepNeedsSearchSubmit && doesActionFulfillIntent(exactSingleIntent, actLower)) {
+                                    fulfilledExactIntent = true
+                                    break
                                 }
                             } else if (actName == "tap_text") {
                                 consecutiveFailures += 1
@@ -5008,6 +5050,11 @@ class NawaOverlayService : Service() {
                     }
                     if (stepSkippedDuplicateCount > 0 && stepExecutedCount == 0 && !stepNeedsSearchSubmit) {
                         if (finalReply.isBlank()) finalReply = "تم تنفيذ الطلب بالفعل وتوقفت فوراً."
+                        break
+                    }
+                    // Exact single-intent lock: user asked for ONE specific action (e.g. "اضغطي على هذا الزر")
+                    // and that exact matching action just succeeded => STOP 100% immediately!
+                    if (fulfilledExactIntent && !stepNeedsSearchSubmit) {
                         break
                     }
                     // Strict stop-on-success: when the server marks done and an action already executed,

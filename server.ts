@@ -111,6 +111,8 @@ import {
   buildAndroidActionSignature,
   buildSkydiveSmartSystemRules,
   buildStopReasonSummaryAr,
+  detectSingleSkydiveIntent,
+  doesActionFulfillSingleIntent,
   evaluateAutonomousStop,
   isSingleStepAndroidGoal,
   recordExecutedAndroidAction,
@@ -4295,6 +4297,7 @@ async function createApp() {
   2. **مربعات مرقّمة Set-of-Mark (\`#1, #2, #3...\`)** مطابقة تماماً لأرقام قائمة \`screenSnapshot.nodes\` (العنبر لحقول البحث/الكتابة، الأزرق السماوي للأزرار والأيقونات، الأخضر للبطاقات والفيديوهات).
 
 ### قواعد سكاي دايف الذهبية (دقة 100%):
+0. **نفّذي الطلب الحرفي وحده فقط (قاعدة إلزامية!)**: إذا قال المستخدم «اضغطي على هذا الزر» فاضغطي على هذا الزر **وحده فقط** ولا تفتحي أي تطبيق ولا تمرّري ولا تضغطي أي زر آخر بعده أبداً. وبالمثل مع كل أمر واحد (فتح تطبيق / رجوع / تمرير / كتابة): استدعي \`android_autoclick\` **مرة واحدة مطابقة للطلب فقط** وتوقفي فوراً دون \`[[SKYDIVE_CONTINUE]]\`.
 1. **يُمنع كتابة كود أو قوائم أو شروحات**: ردي دائماً بـ **جملة عربية واحدة قصيرة** تصف الخطوة الفعلية فقط.
 2. **أولوية التصويب الدقيقة (الأهم!)**:
    • **(أ) زر/أيقونة/حقل عليه رقم مربع ملوّن \`#N\`** في الصورة أو \`screenSnapshot.nodes\` ⇒ استدعي \`android_autoclick action="tap" elementId=N text="..."\` — هذا يصيب منتصف العنصر بدقة البكسل!
@@ -7416,7 +7419,8 @@ async function createApp() {
           m[1].trim().toLowerCase()
         );
       });
-      const isGoalSingleStep = isSingleStepAndroidGoal(effectivePrompt);
+      const exactSingleIntent = skydiveOverlay ? detectSingleSkydiveIntent(effectivePrompt) : null;
+      const isGoalSingleStep = isSingleStepAndroidGoal(effectivePrompt) || exactSingleIntent !== null;
 
       if (skydiveOverlay && validLiveFrame && !reqAbortController.signal.aborted) {
         const isVisualDescriptionTarget =
@@ -7542,6 +7546,33 @@ async function createApp() {
           deviceActions.splice(0, deviceActions.length, ...filteredActions);
         }
       }
+      // Exact single-intent lock: if the user asked for ONE exact action (e.g. "اضغطي على هذا الزر")
+      // and the model proposed multiple actions in the same turn, keep ONLY the single matching action!
+      if (skydiveOverlay && exactSingleIntent && deviceActions.length > 1) {
+        const matchIdx = deviceActions.findIndex((a) =>
+          doesActionFulfillSingleIntent(exactSingleIntent, String(a.action || ''))
+        );
+        if (matchIdx >= 0) {
+          const singleAct = deviceActions[matchIdx];
+          deviceActions.splice(0, deviceActions.length, singleAct);
+        }
+      }
+      // If a matching single-intent action ALREADY succeeded earlier, do NOT execute any extra action!
+      const prevAlreadyFulfilledSingleIntent =
+        exactSingleIntent !== null &&
+        prevActionLogStrings.some((s) => {
+          if (!s.includes('-> ok') || s.includes('BUT search/enter')) return false;
+          const m = s.match(/step\s+\d+:\s*([a-z_]+)\(/i);
+          return m ? doesActionFulfillSingleIntent(exactSingleIntent, m[1]) : false;
+        });
+      if (skydiveOverlay && prevAlreadyFulfilledSingleIntent && !hasPendingSearchSubmit) {
+        deviceActions.splice(0, deviceActions.length);
+        finalJoinedReply = buildStopReasonSummaryAr('single_shot_completed');
+        finalReplies = [finalJoinedReply];
+      }
+      const proposedFulfillsSingleIntent =
+        exactSingleIntent !== null &&
+        deviceActions.some((a) => doesActionFulfillSingleIntent(exactSingleIntent, String(a.action || '')));
       const launchedAppOnFirstStep =
         numericSkydiveStep === 1 &&
         deviceActions.some((a) =>
@@ -7574,13 +7605,15 @@ async function createApp() {
       const prevAlreadySucceededNonSearchSubmit = prevActionLogStrings.some(
         (s) => s.includes('-> ok') && !s.includes('BUT search/enter') && !s.includes('screenChanged=false')
       );
-      // Hard stop gate: once a single-step request has executed its target action (now or previously),
+      // Hard stop gate: once a single-step request has executed its exact target action (now or previously),
       // STOP immediately so Nawa can NEVER keep clicking random buttons or ruin what she just did!
       const isSingleStepActionDone =
-        (performedTerminalSingleAction || prevAlreadySucceededNonSearchSubmit) &&
-        !hasMultiStepConnector &&
-        !hasPendingSearchSubmit &&
-        (isGoalSingleStep || !/(?:مجلد|فولدر|folder)/i.test(effectivePrompt));
+        (proposedFulfillsSingleIntent ||
+          prevAlreadyFulfilledSingleIntent ||
+          ((performedTerminalSingleAction || prevAlreadySucceededNonSearchSubmit) &&
+            !hasMultiStepConnector &&
+            (isGoalSingleStep || !/(?:مجلد|فولدر|folder)/i.test(effectivePrompt)))) &&
+        !hasPendingSearchSubmit;
       const stoppedDueToRepeatedFailures = prevTwoConsecutiveFailures && prevFailureEntries.length >= 2;
       if (skydiveOverlay && stoppedDueToRepeatedFailures) {
         deviceActions.splice(0, deviceActions.length);
@@ -7613,7 +7646,7 @@ async function createApp() {
             ? extracted.externalAppLaunches
             : undefined,
         deviceActions: deviceActions.length > 0 ? deviceActions : undefined,
-        ...(skydiveOverlay ? { skydiveDone } : {}),
+        ...(skydiveOverlay ? { skydiveDone, ...(exactSingleIntent ? { exactSingleIntent } : {}) } : {}),
         externalSessionId: activeExtSessionId,
         externalBrowserSync: undefined,
         clearActiveExternalUrl: shouldClearActiveExternalUrl || undefined,
