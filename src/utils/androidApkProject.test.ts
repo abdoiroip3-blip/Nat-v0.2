@@ -50,6 +50,8 @@ test('buildAndroidApkProjectFiles generates complete Kotlin AccessibilityService
   assert.ok(overlay.content.includes('buildScreenMapJson'));
   assert.ok(overlay.content.includes('executeSemanticPlanStep'));
   assert.ok(overlay.content.includes('compileLocalLiteralPlan'));
+  assert.ok(overlay.content.includes('requestPlanViaChatEndpoint'));
+  assert.ok(overlay.content.includes('validateRemotePlanSteps'));
   assert.ok(overlay.content.includes('setSingleLine(true)'));
   assert.ok(!overlay.content.includes('singleLine = true'));
   assert.ok(!overlay.content.includes('previewScreenMap'));

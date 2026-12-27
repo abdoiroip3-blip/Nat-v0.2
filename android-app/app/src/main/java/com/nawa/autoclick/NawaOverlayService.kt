@@ -606,31 +606,41 @@ class NawaOverlayService : Service() {
                     }
                     if (cancelRequested.get()) break
 
-                    if (respHttp.code !in 200..299 || respHttp.body.isNullOrBlank()) {
-                        val msg = when {
-                            respHttp.code == 404 || respHttp.code == 405 ->
-                                "الخادم المنشور يحتاج إعادة نشر لتفعيل فهم الصيغ الحرة. الأوامر المباشرة (اضغط / افتح / اكتب / انزل / رجوع) تعمل محلياً فوراً."
-                            respHttp.code > 0 ->
-                                "الخادم أعاد خطأ (${respHttp.code}) — لم أنفّذ أي إجراء."
-                            else ->
-                                "لا يوجد اتصال بخادم نواة حالياً — جرّب أمراً مباشراً (مثل: اضغط / افتح / اكتب / انزل / رجوع)."
+                    if (respHttp.code == 404 || respHttp.code == 405) {
+                        // Compatibility bridge for live published server running /api/chat only (zero screenshots, zero coordinates)
+                        val chatBridge = requestPlanViaChatEndpoint(baseUrl, pendingCommand, screenMap, installedApps)
+                        if (cancelRequested.get()) break
+                        if (chatBridge != null) {
+                            status = chatBridge.status
+                            replyText = chatBridge.reply
+                            step = chatBridge.step
+                            remainingList = chatBridge.remainingClauses
+                        } else {
+                            setReplyAndSpeak("تعذّر تحليل الصيغة الحرة عبر الخادم — لم أنفّذ أي إجراء.")
+                            break
+                        }
+                    } else if (respHttp.code !in 200..299 || respHttp.body.isNullOrBlank()) {
+                        val msg = if (respHttp.code > 0) {
+                            "الخادم أعاد خطأ (${respHttp.code}) — لم أنفّذ أي إجراء."
+                        } else {
+                            "لا يوجد اتصال بخادم نواة حالياً — جرّب أمراً مباشراً (مثل: اضغط / افتح / اكتب / انزل / رجوع)."
                         }
                         setReplyAndSpeak(msg)
                         break
+                    } else {
+                        val resp = JSONObject(respHttp.body)
+                        status = resp.optString("status")
+                        replyText = resp.optString("reply").ifEmpty { "لم أنفّذ أي إجراء." }
+                        val plan = resp.optJSONArray("plan") ?: JSONArray()
+                        step = if (plan.length() > 0) plan.getJSONObject(0) else null
+                        val remainingArr = resp.optJSONArray("remainingClauses") ?: JSONArray()
+                        val parsedRem = ArrayList<String>()
+                        for (i in 0 until remainingArr.length()) {
+                            val part = remainingArr.optString(i).trim()
+                            if (part.isNotEmpty()) parsedRem.add(part)
+                        }
+                        remainingList = parsedRem
                     }
-
-                    val resp = JSONObject(respHttp.body)
-                    status = resp.optString("status")
-                    replyText = resp.optString("reply").ifEmpty { "لم أنفّذ أي إجراء." }
-                    val plan = resp.optJSONArray("plan") ?: JSONArray()
-                    step = if (plan.length() > 0) plan.getJSONObject(0) else null
-                    val remainingArr = resp.optJSONArray("remainingClauses") ?: JSONArray()
-                    val parsedRem = ArrayList<String>()
-                    for (i in 0 until remainingArr.length()) {
-                        val part = remainingArr.optString(i).trim()
-                        if (part.isNotEmpty()) parsedRem.add(part)
-                    }
-                    remainingList = parsedRem
                 }
 
                 if (status != "ready" || step == null) {
@@ -965,6 +975,248 @@ class NawaOverlayService : Service() {
         }
 
         return partial
+    }
+
+    private fun requestPlanViaChatEndpoint(
+        baseUrl: String,
+        command: String,
+        screenMap: JSONObject,
+        installedApps: JSONArray
+    ): LocalCompileResult? {
+        val elems = screenMap.optJSONArray("elements") ?: JSONArray()
+        val mapLines = StringBuilder()
+        val limit = elems.length().coerceAtMost(75)
+        for (i in 0 until limit) {
+            val e = elems.getJSONObject(i)
+            val flags = ArrayList<String>()
+            if (e.optBoolean("clickable", false)) flags.add("clickable")
+            if (e.optBoolean("editable", false)) flags.add("editable")
+            if (e.optBoolean("longClickable", false)) flags.add("long")
+            if (e.optBoolean("focused", false)) flags.add("focused")
+            val flagStr = if (flags.isNotEmpty()) "|${flags.joinToString(",")}" else ""
+            mapLines.append(e.optString("id"))
+                .append(" [")
+                .append(e.optString("kind"))
+                .append(flagStr)
+                .append("] ")
+                .append(e.optString("label").take(60))
+                .append("\n")
+        }
+        val appsLines = StringBuilder()
+        val appsLimit = installedApps.length().coerceAtMost(60)
+        for (i in 0 until appsLimit) {
+            val a = installedApps.getJSONObject(i)
+            if (i > 0) appsLines.append(" | ")
+            appsLines.append(a.optString("label")).append("=").append(a.optString("packageName"))
+        }
+
+        val plannerPrompt = buildString {
+            append("أعد JSON فقط بدون أي نص أو شرح إضافي ولا تستدعِ أي أداة.\n")
+            append("ممنوع استخدام أي إحداثيات (x/y) وممنوع إضافة أي خطوة خارج أمر المستخدم الحرفي.\n")
+            append("أمر المستخدم: \"").append(command.take(260)).append("\"\n")
+            append("العناصر الظاهرة:\n")
+            if (mapLines.isNotEmpty()) append(mapLines.toString()) else append("(لا توجد عناصر)\n")
+            if (appsLines.isNotEmpty()) {
+                append("التطبيقات المثبتة: ").append(appsLines.toString()).append("\n")
+            }
+            append("أعد خطوة واحدة فقط من الصيغ:\n")
+            append("{\"steps\":[{\"op\":\"PRESS_NODE\",\"targetId\":\"E#\"}]}\n")
+            append("{\"steps\":[{\"op\":\"LONG_PRESS_NODE\",\"targetId\":\"E#\"}]}\n")
+            append("{\"steps\":[{\"op\":\"SET_TEXT\",\"targetId\":\"E#\",\"text\":\"...\"}]}\n")
+            append("{\"steps\":[{\"op\":\"SCROLL_DIR\",\"direction\":\"down|up|left|right\"}]}\n")
+            append("{\"steps\":[{\"op\":\"OPEN_APP\",\"packageName\":\"pkg\"}]}\n")
+            append("{\"steps\":[{\"op\":\"SYSTEM_ACTION\",\"name\":\"back|home|recents|lock|settings|quick_settings|app_drawer\"}]}\n")
+            append("أو إذا كان الأمر منفياً أو سؤالاً أو غير موجود: {\"steps\":[{\"op\":\"NO_OP\",\"reason\":\"...\"}]}")
+        }
+
+        val payload = JSONObject()
+            .put("skydiveOverlay", true)
+            .put("message", plannerPrompt)
+            .put("screenMap", screenMap)
+            .put("installedApps", installedApps)
+
+        val respHttp = postJsonWithStatus("$baseUrl/api/chat", payload)
+        if (respHttp.code !in 200..299 || respHttp.body.isNullOrBlank()) return null
+
+        val resp = try {
+            JSONObject(respHttp.body)
+        } catch (_: Throwable) {
+            return null
+        }
+
+        // If the server already supports Skydive v2 directly on /api/chat
+        if (resp.optString("system") == "screen-map-plan-v2") {
+            val plan = resp.optJSONArray("plan") ?: JSONArray()
+            val step = if (plan.length() > 0) plan.getJSONObject(0) else null
+            val remArr = resp.optJSONArray("remainingClauses") ?: JSONArray()
+            val rem = ArrayList<String>()
+            for (i in 0 until remArr.length()) {
+                val part = remArr.optString(i).trim()
+                if (part.isNotEmpty()) rem.add(part)
+            }
+            return LocalCompileResult(
+                resp.optString("status").ifEmpty { "no_op" },
+                resp.optString("reply").ifEmpty { "لم أنفّذ أي إجراء." },
+                step,
+                rem
+            )
+        }
+
+        // Legacy /api/chat server: parse strict JSON ONLY from reply text and validate every field on device!
+        val rawReply = resp.optString("reply").trim()
+        val parsed = extractFirstJsonObject(rawReply) ?: return LocalCompileResult(
+            "not_found",
+            "لم أجد إجراءً مطابقاً لما طلبته بالضبط — لم أنفّذ شيئاً.",
+            null,
+            emptyList()
+        )
+        val steps = parsed.optJSONArray("steps") ?: return LocalCompileResult(
+            "not_found",
+            "لم أجد إجراءً مطابقاً لما طلبته بالضبط — لم أنفّذ شيئاً.",
+            null,
+            emptyList()
+        )
+        return validateRemotePlanSteps(command, screenMap, installedApps, steps)
+    }
+
+    private fun extractFirstJsonObject(raw: String): JSONObject? {
+        val cleaned = raw
+            .replace(Regex("```(?:json)?", RegexOption.IGNORE_CASE), "")
+            .replace("```", "")
+            .trim()
+        val start = cleaned.indexOf('{')
+        val end = cleaned.lastIndexOf('}')
+        if (start < 0 || end <= start) return null
+        return try {
+            JSONObject(cleaned.substring(start, end + 1))
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun validateRemotePlanSteps(
+        command: String,
+        screenMap: JSONObject,
+        installedApps: JSONArray,
+        steps: JSONArray
+    ): LocalCompileResult {
+        if (isNonActionOrNegated(command)) {
+            return LocalCompileResult("no_op", "حاضر، لم أنفّذ أي إجراء.", JSONObject().put("op", "NO_OP"), emptyList())
+        }
+        val p = normalizeText(command)
+        val allowsScroll = Regex("(?:انزل|انزلي|اطلع|اطلعي|مرر|مرري|اسحب|اسحبي|تحت|فوق|يمين|يسار|scroll|swipe)", RegexOption.IGNORE_CASE).containsMatchIn(p)
+        val allowsOpen = Regex("(?:افتح|افتحي|شغل|شغلي|ادخل|ادخلي|وديني|روح|روحي|open|launch)", RegexOption.IGNORE_CASE).containsMatchIn(p)
+        val allowsType = Regex("(?:اكتب|اكتبي|ادخل|type|write)", RegexOption.IGNORE_CASE).containsMatchIn(p)
+        val allowsSys = Regex("(?:رجوع|ارجع|الرئيسيه|الهوم|المهام|الحديثه|اقفل|قفل|اعدادات|ضبط|درج|قائمه\\s+التطبيقات|back|home|recents|lock|settings)", RegexOption.IGNORE_CASE).containsMatchIn(p)
+        val allowsLong = Regex("(?:مطول|طويل|مطوّل|long\\s+press)", RegexOption.IGNORE_CASE).containsMatchIn(p)
+
+        val elemsById = HashMap<String, JSONObject>()
+        val elemsArr = screenMap.optJSONArray("elements") ?: JSONArray()
+        for (i in 0 until elemsArr.length()) {
+            val e = elemsArr.getJSONObject(i)
+            elemsById[e.optString("id").trim().uppercase(Locale.ROOT)] = e
+        }
+        val appsByPkg = HashMap<String, JSONObject>()
+        for (i in 0 until installedApps.length()) {
+            val a = installedApps.getJSONObject(i)
+            appsByPkg[a.optString("packageName").trim()] = a
+        }
+
+        val clauses = splitExplicitClauses(command)
+        val remaining = if (clauses.size > 1) clauses.drop(1) else emptyList()
+
+        for (i in 0 until steps.length()) {
+            val s = steps.optJSONObject(i) ?: continue
+            // Hard block on coordinates in the new v2 system
+            if (s.has("x") || s.has("y") || s.has("xNorm") || s.has("yNorm")) continue
+
+            val op = s.optString("op").ifEmpty { s.optString("action") }.trim().uppercase(Locale.ROOT)
+            when (op) {
+                "NO_OP" -> {
+                    val reason = s.optString("reason").trim().ifEmpty { "لم أنفّذ أي إجراء." }.take(140)
+                    return LocalCompileResult("no_op", reason, JSONObject().put("op", "NO_OP"), emptyList())
+                }
+                "PRESS_NODE" -> {
+                    val tid = s.optString("targetId").trim().uppercase(Locale.ROOT)
+                    val node = elemsById[tid] ?: continue
+                    if (!node.optBoolean("enabled", true)) continue
+                    val lbl = node.optString("label")
+                    return LocalCompileResult(
+                        "ready",
+                        "أضغط على «$lbl».",
+                        JSONObject().put("op", "PRESS_NODE").put("targetId", tid).put("label", lbl),
+                        remaining
+                    )
+                }
+                "LONG_PRESS_NODE" -> {
+                    if (!allowsLong) continue
+                    val tid = s.optString("targetId").trim().uppercase(Locale.ROOT)
+                    val node = elemsById[tid] ?: continue
+                    if (!node.optBoolean("enabled", true)) continue
+                    val lbl = node.optString("label")
+                    return LocalCompileResult(
+                        "ready",
+                        "أضغط مطولاً على «$lbl».",
+                        JSONObject().put("op", "LONG_PRESS_NODE").put("targetId", tid).put("label", lbl),
+                        remaining
+                    )
+                }
+                "SET_TEXT" -> {
+                    if (!allowsType) continue
+                    val tid = s.optString("targetId").trim().uppercase(Locale.ROOT)
+                    val txt = s.optString("text", "").take(500)
+                    val node = elemsById[tid] ?: continue
+                    if (!node.optBoolean("editable", false) || txt.isEmpty()) continue
+                    return LocalCompileResult(
+                        "ready",
+                        "أكتب «${txt.take(40)}».",
+                        JSONObject().put("op", "SET_TEXT").put("targetId", tid).put("text", txt),
+                        remaining
+                    )
+                }
+                "SCROLL_DIR" -> {
+                    if (!allowsScroll) continue
+                    val dir = s.optString("direction").trim().lowercase(Locale.ROOT)
+                    if (dir !in listOf("down", "up", "left", "right")) continue
+                    return LocalCompileResult(
+                        "ready",
+                        "أمرر الشاشة مرة واحدة.",
+                        JSONObject().put("op", "SCROLL_DIR").put("direction", dir),
+                        remaining
+                    )
+                }
+                "OPEN_APP" -> {
+                    if (!allowsOpen) continue
+                    val pkg = s.optString("packageName").trim()
+                    val app = appsByPkg[pkg] ?: continue
+                    val lbl = app.optString("label").ifEmpty { pkg }
+                    return LocalCompileResult(
+                        "ready",
+                        "أفتح «$lbl».",
+                        JSONObject().put("op", "OPEN_APP").put("packageName", pkg).put("label", lbl),
+                        remaining
+                    )
+                }
+                "SYSTEM_ACTION" -> {
+                    if (!allowsSys) continue
+                    val name = s.optString("name").trim().lowercase(Locale.ROOT)
+                    if (name !in listOf("back", "home", "recents", "lock", "settings", "quick_settings", "app_drawer")) continue
+                    return LocalCompileResult(
+                        "ready",
+                        "أنفّذ أمر النظام المطلوب.",
+                        JSONObject().put("op", "SYSTEM_ACTION").put("name", name),
+                        remaining
+                    )
+                }
+            }
+        }
+
+        return LocalCompileResult(
+            "not_found",
+            "لم أنفّذ أي إجراء لأن العنصر أو الأمر غير مطابق تماماً لما طلبته.",
+            null,
+            emptyList()
+        )
     }
 
     private fun collectInstalledAppsJson(): JSONArray {
