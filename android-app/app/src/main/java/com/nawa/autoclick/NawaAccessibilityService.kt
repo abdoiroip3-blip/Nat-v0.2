@@ -130,13 +130,13 @@ class NawaAccessibilityService : AccessibilityService() {
         if (cmd.has(normKey) && !cmd.isNull(normKey)) {
             val nv = cmd.optDouble(normKey, Double.NaN)
             if (!nv.isNaN() && nv >= 0.0) {
-                val frac = if (nv <= 1.0 && nv > 0.0) nv else nv.coerceIn(0.0, 1000.0) / 1000.0
+                val frac = if (nv > 0.0 && nv < 1.0) nv else nv.coerceIn(0.0, 1000.0) / 1000.0
                 return (frac * maxPx).toFloat().coerceIn(6f, (maxPx - 6).toFloat())
             }
         }
         val raw = cmd.optDouble(rawKey, Double.NaN)
         if (!raw.isNaN() && raw >= 0.0) {
-            val scaled = if (raw <= 1.0 && raw > 0.0) raw * maxPx else raw
+            val scaled = if (raw > 0.0 && raw < 1.0) raw * maxPx else raw
             return scaled.toFloat().coerceIn(6f, (maxPx - 6).toFloat())
         }
         return -1f
@@ -541,7 +541,8 @@ class NawaAccessibilityService : AccessibilityService() {
         for (root in roots) {
             walk(root, 0)
         }
-        return (insideBest ?: nearBest) ?: Pair(x, y)
+        // Only snap when (x, y) is strictly INSIDE a small clickable control — NEVER pull a tap sideways onto a neighbor icon!
+        return insideBest ?: Pair(x, y)
     }
 
     fun performTapNow(x: Float, y: Float, label: String = "ضغط"): Boolean {

@@ -2675,7 +2675,7 @@ async function createApp() {
   const nawaSkydiveInAppTools: FunctionDeclaration[] = nawaSkydiveTools.map((tool) => ({
     ...tool,
     description:
-      'أداة تنفيذ مباشر على الشاشة الحالية المفتوحة الآن فقط! يُمنع فتح المتصفح أو أي تطبيق آخر أو متجر بلاي. استخدمي tap مع xNorm و yNorm (0..1000) في منتصف الزر/العنصر/الفيديو الظاهر في الصورة.',
+      'أداة تنفيذ مباشر على الشاشة الحالية المفتوحة الآن فقط! الصورة المرفقة هي لقطة شاشة كاملة نقية بدون خطوط أو أرقام مرسومة. يُمنع فتح المتصفح أو أي تطبيق آخر أو متجر بلاي. استخدمي tap مع xNorm و yNorm (0..1000) في المركز البصري الحقيقي للزر/الأيقونة فقط مع text يصفه بدقة.',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -2684,15 +2684,15 @@ async function createApp() {
           description:
             'tap | tap_text | double_tap | long_press | swipe | scroll_down | scroll_up | scroll_left | scroll_right | text | submit | search_key | search | key | wait. ممنوع تماماً open_browser أو open_url أو launch أو launch_app أو uninstall أو open_settings!',
         },
-        elementId: { type: Type.NUMBER, description: 'الأدق! رقم العنصر (#1, #2, ...) المرسوم في المربع الملوّن على الصورة وفي screenSnapshot.nodes' },
+        elementId: { type: Type.NUMBER, description: 'اختياري: مرّريه فقط إذا كان النص/الوصف في screenSnapshot.nodes مطابقاً حرفياً للزر المطلوب! لا تخمّني الرقم أبداً.' },
         x: { type: Type.NUMBER },
         y: { type: Type.NUMBER },
-        xNorm: { type: Type.NUMBER, description: 'من 0 (يسار الصورة) إلى 1000 (يمين الصورة) المقروء من المسطرة أعلى الصورة' },
-        yNorm: { type: Type.NUMBER, description: 'من 0 (أعلى الصورة) إلى 1000 (أسفل الصورة) المقروء من المسطرة يسار الصورة' },
+        xNorm: { type: Type.NUMBER, description: 'إحداثي أفقي نسبي 0 (يسار الصورة الكاملة) إلى 1000 (يمين الصورة الكاملة)' },
+        yNorm: { type: Type.NUMBER, description: 'إحداثي عمودي نسبي 0 (أعلى الصورة الكاملة) إلى 1000 (أسفل الصورة الكاملة)' },
         x2Norm: { type: Type.NUMBER },
         y2Norm: { type: Type.NUMBER },
         durationMs: { type: Type.NUMBER },
-        text: { type: Type.STRING, description: 'اسم/نص/وصف الزر أو الفيديو الموجود في الشاشة الحالية، أو نص البحث داخل التطبيق الحالي' },
+        text: { type: Type.STRING, description: 'اسم/نص/وصف الزر أو الأيقونة أو الفيديو المطلوب بالضبط، أو نص البحث داخل التطبيق الحالي' },
         submit: { type: Type.BOOLEAN },
         keyCode: { type: Type.NUMBER, description: 'BACK=4 أو ENTER=66 أو PLAY_PAUSE=85' },
         note: { type: Type.STRING },
@@ -4354,7 +4354,7 @@ async function createApp() {
       const findExactNodeMatch = (labelRaw: string) => {
         const q = normalizeArText(labelRaw);
         if (!q || q.length < 1 || snapNodesList.length === 0) return null;
-        const maxArea = snapSw > 1 && snapSh > 1 ? snapSw * snapSh * 0.35 : Number.MAX_SAFE_INTEGER;
+        const maxArea = snapSw > 1 && snapSh > 1 ? snapSw * snapSh * 0.20 : Number.MAX_SAFE_INTEGER;
         const boxRx = /\[(\d+),(\d+)\]\[(\d+),(\d+)\]/;
         const exactHits = snapNodesList.filter((n) => {
           const texts = [n.text, n.desc, n.hint]
@@ -4468,11 +4468,12 @@ async function createApp() {
         }
       };
 
+      const droppedUnverifiedTapActions = new Set<Record<string, unknown>>();
       for (const act of deviceActions) {
         const actType = String(act.action || '').toLowerCase();
         if (!isTapLike(actType)) continue;
 
-        // Stage 1: elementId (#N) — cross-verify node size AND label overlap since main screenshot is clean (no #N badges drawn)
+        // Stage 1: elementId (#N) — STRICT verification: reject unlabeled, oversized, or label-mismatched nodes!
         const elId = Number(act.elementId);
         if (Number.isFinite(elId) && elId > 0 && snapNodesList.length > 0) {
           const matchedNode = snapNodesList.find((n, idx) => (typeof n?.order === 'number' ? n.order : idx + 1) === Math.floor(elId));
@@ -4483,17 +4484,18 @@ async function createApp() {
               const bm = matchedNode.bounds.match(boxRx);
               if (bm) {
                 const area = (Number(bm[3]) - Number(bm[1])) * (Number(bm[4]) - Number(bm[2]));
-                if (area > snapSw * snapSh * 0.45) nodeAreaOk = false;
+                if (area > snapSw * snapSh * 0.25) nodeAreaOk = false;
               }
             }
             const wantedText = normalizeArText(String(act.text || act.note || ''));
             const nodeTexts = [matchedNode.text, matchedNode.desc, matchedNode.hint]
               .map((v) => normalizeArText(String(v || '')))
               .filter(Boolean);
+            // NEVER accept an unlabeled node or an elementId without an explicit matching label!
             const labelOk =
-              !wantedText ||
-              nodeTexts.length === 0 ||
-              nodeTexts.some((nt) => nt === wantedText || nt.includes(wantedText) || wantedText.includes(nt));
+              wantedText.length > 0 &&
+              nodeTexts.length > 0 &&
+              nodeTexts.some((nt) => nt === wantedText || nt.includes(wantedText) || (nt.length >= 2 && wantedText.includes(nt)));
             if (nodeAreaOk && labelOk) {
               const cx = Number(matchedNode.centerX || 0);
               const cy = Number(matchedNode.centerY || 0);
@@ -4515,7 +4517,6 @@ async function createApp() {
               act.groundSource = 'element_id';
               continue;
             }
-            // Reject mismatched/giant hallucinated elementId so Stage 2 / Stage 3 visual grounding takes over cleanly
             delete act.elementId;
           }
         }
@@ -4543,12 +4544,11 @@ async function createApp() {
           }
         }
 
-        // Stage 3: Visual pixel grounding (ALWAYS runs when no exact node matched!)
+        // Stage 3: High-precision visual grounding (gemini-4-hydrogen -> box_2d)
         if (validLiveFrame && !abortCtrl.signal.aborted) {
           const visualTarget = labelHint || effectivePrompt;
-          const g = await groundTargetVisually(visualTarget, hasUsableCoords(act) ? 0.30 : 0.24);
+          const g = await groundTargetVisually(visualTarget, 0.45);
           if (g.found && g.xNorm !== undefined && g.yNorm !== undefined) {
-            // Overwrite rough model xNorm/yNorm with tight box_2d visual center!
             delete act.x;
             delete act.y;
             act.xNorm = g.xNorm;
@@ -4559,7 +4559,19 @@ async function createApp() {
             if (g.boxH && g.boxH > 0) act.boxH = g.boxH;
             if (!act.text && g.matchedLabel) act.text = g.matchedLabel;
             if (actType === 'tap_text') act.action = 'tap';
+          } else {
+            // Do NOT fall back to rough unverified coordinates — refusing to guess prevents wrong taps!
+            droppedUnverifiedTapActions.add(act);
           }
+        } else if (!hasUsableCoords(act)) {
+          droppedUnverifiedTapActions.add(act);
+        }
+      }
+      if (droppedUnverifiedTapActions.size > 0) {
+        const kept = deviceActions.filter((a) => !droppedUnverifiedTapActions.has(a));
+        deviceActions.splice(0, deviceActions.length, ...kept);
+        if (deviceActions.length === 0) {
+          finalReply = 'ما لقيت العنصر المطلوب بوضوح على الشاشة، ما ضغطت مكان خطأ.';
         }
       }
 
@@ -4578,13 +4590,14 @@ async function createApp() {
 
       if (
         deviceActions.length === 0 &&
+        droppedUnverifiedTapActions.size === 0 &&
         validLiveFrame &&
         !isPureQuestion &&
         !prevAlreadySucceededAnyNonReadOnly &&
         (looksLikeTapRequest || skydiveBlockedLeavingAction) &&
         !abortCtrl.signal.aborted
       ) {
-        const g = await groundTargetVisually(effectivePrompt, 0.24);
+        const g = await groundTargetVisually(effectivePrompt, 0.50);
         if (g.found && g.xNorm !== undefined && g.yNorm !== undefined) {
           const label = g.matchedLabel || 'العنصر المطلوب';
           deviceActions.push({
@@ -4624,15 +4637,18 @@ async function createApp() {
         }
       }
 
-      // Exact single-intent lock: keep ONLY the single matching action!
-      if (exactSingleIntent && deviceActions.length > 1) {
-        const matchIdx = deviceActions.findIndex((a) =>
-          doesActionFulfillSingleIntent(exactSingleIntent, String(a.action || ''))
+      // Strict single-action lock: keep ONLY ONE action when prompt is not explicitly multi-step!
+      const hasMultiStepConnector =
+        /(?:\s(?:ثم|بعدين|بعدها|وبعدين|وبعدها)\s|\sو(?:اضغط|اضغطي|اكتب|اكتبي|ابحث|ابحثي|دوس|دوسي|شغل|شغلي|مرر|مرري|اسحب|اسحبي|اختار|اختاري|ادخل|ادخلي|ارسل|ارسلي)|\b(?:then|and then|and tap|and click|and type|and search|and press)\b)/i.test(
+          effectivePrompt
         );
-        if (matchIdx >= 0) {
-          const singleAct = deviceActions[matchIdx];
-          deviceActions.splice(0, deviceActions.length, singleAct);
-        }
+      const isSearchPrompt = /(?:ابحث|دور|فتش|\bsearch\b)/i.test(normalizedPrompt);
+      if (deviceActions.length > 1 && (!hasMultiStepConnector || exactSingleIntent)) {
+        const matchIdx = exactSingleIntent
+          ? deviceActions.findIndex((a) => doesActionFulfillSingleIntent(exactSingleIntent, String(a.action || '')))
+          : deviceActions.findIndex((a) => !['wait', 'status', 'read_screen', 'screenshot'].includes(String(a.action || '').toLowerCase()));
+        const singleAct = deviceActions[matchIdx >= 0 ? matchIdx : 0];
+        deviceActions.splice(0, deviceActions.length, singleAct);
       }
 
       const proposedFulfillsSingleIntent =
@@ -4641,15 +4657,12 @@ async function createApp() {
       const launchedAppOnFirstStep =
         numericSkydiveStep === 1 &&
         deviceActions.some((a) => ['launch', 'launch_app', 'open_browser', 'open_url'].includes(String(a.action || '').toLowerCase()));
-      const hasMultiStepConnector =
-        /(?:\s(?:ثم|بعدين|بعدها|وبعدين|وبعدها)\s|\sو(?:اضغط|اضغطي|اكتب|اكتبي|ابحث|ابحثي|دوس|دوسي|شغل|شغلي|مرر|مرري|اسحب|اسحبي|اختار|اختاري|ادخل|ادخلي|ارسل|ارسلي)|\b(?:then|and then|and tap|and click|and type|and search|and press)\b)/i.test(
-          effectivePrompt
-        );
       const performedTerminalSingleAction = deviceActions.some((a) =>
         [
           'launch', 'launch_app', 'open_browser', 'open_url', 'open_settings',
           'quick_settings', 'open_app_drawer', 'search', 'submit', 'search_key',
           'tap', 'tap_text', 'double_tap', 'long_press', 'text',
+          'scroll_down', 'scroll_up', 'scroll_left', 'scroll_right', 'swipe', 'key', 'lock_screen',
         ].includes(String(a.action || '').toLowerCase())
       );
       const prevAlreadySucceededNonSearchSubmit = prevActionLogStrings.some(
@@ -4659,6 +4672,7 @@ async function createApp() {
         (proposedFulfillsSingleIntent ||
           ((performedTerminalSingleAction || prevAlreadySucceededNonSearchSubmit) &&
             !hasMultiStepConnector &&
+            (!isSearchPrompt || performedTerminalSingleAction) &&
             (isGoalSingleStep || !/(?:مجلد|فولدر|folder)/i.test(effectivePrompt)))) &&
         !hasPendingSearchSubmit;
 

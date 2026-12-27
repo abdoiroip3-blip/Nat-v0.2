@@ -607,13 +607,13 @@ class NawaAccessibilityService : AccessibilityService() {
         if (cmd.has(normKey) && !cmd.isNull(normKey)) {
             val nv = cmd.optDouble(normKey, Double.NaN)
             if (!nv.isNaN() && nv >= 0.0) {
-                val frac = if (nv <= 1.0 && nv > 0.0) nv else nv.coerceIn(0.0, 1000.0) / 1000.0
+                val frac = if (nv > 0.0 && nv < 1.0) nv else nv.coerceIn(0.0, 1000.0) / 1000.0
                 return (frac * maxPx).toFloat().coerceIn(6f, (maxPx - 6).toFloat())
             }
         }
         val raw = cmd.optDouble(rawKey, Double.NaN)
         if (!raw.isNaN() && raw >= 0.0) {
-            val scaled = if (raw <= 1.0 && raw > 0.0) raw * maxPx else raw
+            val scaled = if (raw > 0.0 && raw < 1.0) raw * maxPx else raw
             return scaled.toFloat().coerceIn(6f, (maxPx - 6).toFloat())
         }
         return -1f
@@ -1018,7 +1018,8 @@ class NawaAccessibilityService : AccessibilityService() {
         for (root in roots) {
             walk(root, 0)
         }
-        return (insideBest ?: nearBest) ?: Pair(x, y)
+        // Only snap when (x, y) is strictly INSIDE a small clickable control — NEVER pull a tap sideways onto a neighbor icon!
+        return insideBest ?: Pair(x, y)
     }
 
     fun performTapNow(x: Float, y: Float, label: String = "ضغط"): Boolean {
@@ -4171,20 +4172,9 @@ class NawaOverlayService : Service() {
     }
 
     private fun executeLocalOrSend(cmd: String) {
-        worker.execute {
-            val local = tryExecuteDirectDeviceCommand(cmd)
-            if (local != null) {
-                appendHistoryTurn(cmd, local)
-                mainHandler.post {
-                    userBubbleView?.text = cmd
-                    userBubbleView?.visibility = View.VISIBLE
-                    replyView?.text = local
-                    scrollReplyToBottom()
-                }
-            } else {
-                sendPromptToNawa(cmd)
-            }
-        }
+        // Always route Skydive commands through the isolated vision pipeline so local loose substring
+        // matching NEVER clicks the wrong button or hijacks the user into Settings/Play Store!
+        sendPromptToNawa(cmd)
     }
 
     private fun toggleVoiceInput() {
@@ -4900,9 +4890,22 @@ class NawaOverlayService : Service() {
                             collapseDrawer()
                         }
                         var currentFingerprint = beforeFingerprint
-                        for (i in 0 until deviceActions.length()) {
+                        // HARD CLIENT-SIDE SINGLE-ACTION LOCK:
+                        // When the user did NOT give a multi-step command, execute AT MOST 1 action!
+                        val actionCountToRun = if (!multiStepHint) 1 else deviceActions.length()
+                        val singleActionIdx = if (!multiStepHint && deviceActions.length() > 1) {
+                            val preferred = (0 until deviceActions.length()).firstOrNull { idx ->
+                                val a = deviceActions.optJSONObject(idx)?.optString("action", "").orEmpty().trim().lowercase()
+                                a !in setOf("status", "read_screen", "screenshot", "wait", "scroll_down", "scroll_up", "scroll_left", "scroll_right")
+                            }
+                            preferred ?: 0
+                        } else {
+                            0
+                        }
+                        for (i in 0 until actionCountToRun) {
                             if (cancelLoop.get() || pendingSteerPrompt != null) break
-                            val act = deviceActions.optJSONObject(i) ?: continue
+                            val actualIdx = if (!multiStepHint) singleActionIdx else i
+                            val act = deviceActions.optJSONObject(actualIdx) ?: continue
                             val actName = act.optString("action", "")
                             val actLower = actName.trim().lowercase()
                             val isReadOnlyAct = actLower == "status" || actLower == "read_screen" || actLower == "screenshot" || actLower == "wait"
@@ -4996,41 +4999,8 @@ class NawaOverlayService : Service() {
                         npCheck.contains("معاينه") || npCheck.contains("تشغيل") || npCheck.contains("ايقاف") ||
                         npCheck.contains("حفظ") || npCheck.contains("نسخ") || npCheck.contains("مسح") ||
                         npCheck.contains("موافق") || npCheck.contains("فتح ملف")
-                    // Smart exact-node local rescue: if server returned NO valid tap action (or hallucinated off-app)
-                    // on a clear button-tap request inside the current screen, click the exact matching text node right here!
-                    if (stepExecutedCount == 0 && isTapOrInAppIntent && a11y != null && !cancelLoop.get() && !userExplicitlyAskedToLeaveCurrentApp(activePrompt)) {
-                        val candidateBtn = npCheck
-                            .replace(Regex("(?:اضغطي|اضغط|دوسي|دوس|انقري|انقر|اكبسي|اكبس|اختاري|اختار|فعلي|فعل|بدلي|بدل|حولي|حول|شغلي|شغل)"), " ")
-                            .replace(Regex("\\\\b(?:على|علي|الزر|زر|خيار|الوضع|المظهر|الآن|الان|لو|سمحت|من|فضلك|لي|هذا|هذه)\\\\b"), " ")
-                            .replace(Regex("\\\\s+"), " ")
-                            .trim()
-                        if (candidateBtn.length in 2..28) {
-                            val hit = runWithOverlayHidden(140L) { a11y.tapTextNow(candidateBtn) }
-                            if (hit != null) {
-                                stepExecutedCount += 1
-                                anyActionExecutedOverall = true
-                                finalReply = "أضغط الآن على «$candidateBtn»."
-                                executedLog.add("step $step: exact_node_rescue($candidateBtn) -> ok")
-                            }
-                        }
-                    }
-
-                    // Local safety fallback ONLY on step 1 for clear app/system/search commands (never leave app for button/tap commands!)
-                    val np = normArabic(activePrompt)
-                    val isScreenRef = np.contains("هنا") || np.contains("هن") || np.contains("هذا") || np.contains("هذه") ||
-                        np.contains("تلك") || np.contains("ذلك") || np.contains("عليها") || np.contains("عليه") ||
-                        np.contains("هذيك") || np.contains("هذاك") || np.contains("الشاشه") || np.contains("تشوف") ||
-                        np.contains("شوفي") || np.contains("انظري")
-                    if (step == 1 && !anyActionExecutedOverall && !isScreenRef && !isTapOrInAppIntent && !cancelLoop.get()) {
-                        val safety = tryExecuteDirectDeviceCommand(activePrompt)
-                        if (safety != null) {
-                            anyActionExecutedOverall = true
-                            stepExecutedCount += 1
-                            executedLog.add("step 1: direct_local -> ok")
-                            finalReply = safety
-                            if (!multiStepHint && pendingSteerPrompt == null) break
-                        }
-                    }
+                    // NO loose local exact_node_rescue or direct hijacking!
+                    // If the vision server didn't find a confident target, stay still instead of tapping a random wrong button.
 
                     val stepReply = json.optString("reply", if (stepExecutedCount > 0) "تم التنفيذ." else "")
                         .replace("[[SPLIT_MSG]]", "\\n")
@@ -5054,6 +5024,11 @@ class NawaOverlayService : Service() {
                         if (finalReply.isBlank()) finalReply = "تم تنفيذ الطلب بالفعل وتوقفت فوراً."
                         break
                     }
+                    // HARD SINGLE-COMMAND STOP: never loop into step 2/3 and do random extra actions
+                    // when the user only asked for one action!
+                    if (!multiStepHint && !stepNeedsSearchSubmit && (anyActionExecutedOverall || serverDone || stepExecutedCount == 0)) {
+                        break
+                    }
                     // Exact single-intent lock: user asked for ONE specific action (e.g. "اضغطي على هذا الزر")
                     // and that exact matching action just succeeded => STOP 100% immediately!
                     if (fulfilledExactIntent && !stepNeedsSearchSubmit) {
@@ -5070,14 +5045,10 @@ class NawaOverlayService : Service() {
                         try { Thread.sleep(settleRetry) } catch (_: Throwable) {}
                         continue
                     }
-                    val canVisualRetry = step < maxSteps && visualRetriesUsed < 1 && stepExecutedCount == 0 && !cancelLoop.get() &&
+                    val canVisualRetry = multiStepHint && step < maxSteps && visualRetriesUsed < 1 && stepExecutedCount == 0 && !cancelLoop.get() &&
                         !anyActionExecutedOverall &&
                         executedLog.any {
-                            it.contains("text node not found") ||
-                            it.contains("NOT ON CURRENT VISIBLE SCREEN") ||
-                            it.contains("search(") ||
-                            it.contains("text(") ||
-                            it.contains("-> failed")
+                            it.contains("search(") || it.contains("text(")
                         }
                     if (canVisualRetry) {
                         visualRetriesUsed += 1
@@ -5085,9 +5056,9 @@ class NawaOverlayService : Service() {
                     if (stepExecutedCount == 0 && !canVisualRetry) break
                     // Stop cleanly the moment the server says the task is DONE!
                     if (serverDone && !stepNeedsSearchSubmit && !canVisualRetry && !(multiStepHint && step == 1 && stepChangedApp)) break
-                    val pureScrollOnly = (np.contains("انزل") || np.contains("مرر") || np.contains("اسحب") || np.contains("اطلع") || np.contains("لليمين") || np.contains("لليسار")) &&
-                        !np.contains("اضغط") && !np.contains("دوس") && !np.contains("انقر") && !np.contains("اكبس") && !np.contains("ابحث") && !np.contains("افتح") && !np.contains("شغل")
-                    val shouldContinueAfterScroll = stepDidScroll && !pureScrollOnly && !serverDone
+                    val pureScrollOnly = (npCheck.contains("انزل") || npCheck.contains("مرر") || npCheck.contains("اسحب") || npCheck.contains("اطلع") || npCheck.contains("لليمين") || npCheck.contains("لليسار")) &&
+                        !npCheck.contains("اضغط") && !npCheck.contains("دوس") && !npCheck.contains("انقر") && !npCheck.contains("اكبس") && !npCheck.contains("ابحث") && !npCheck.contains("افتح") && !npCheck.contains("شغل")
+                    val shouldContinueAfterScroll = multiStepHint && stepDidScroll && !pureScrollOnly && !serverDone
                     if (!canVisualRetry && !shouldContinueAfterScroll && serverDone && !(multiStepHint && step == 1 && stepChangedApp)) break
                     if (step >= maxSteps) break
 
@@ -5311,8 +5282,10 @@ class NawaOverlayService : Service() {
                 var lx = resp.optDouble("xNorm", Double.NaN)
                 var ly = resp.optDouble("yNorm", Double.NaN)
                 if (lx.isNaN() || ly.isNaN()) return null
-                if (lx in 0.0..1.0) lx *= 1000.0
-                if (ly in 0.0..1.0) ly *= 1000.0
+                if (lx in 0.0..1.0 && ly in 0.0..1.0 && (lx < 1.0 || ly < 1.0)) {
+                    lx *= 1000.0
+                    ly *= 1000.0
+                }
                 val fullXNorm = crop.xMinNorm + (lx.coerceIn(0.0, 1000.0) / 1000.0) * (crop.xMaxNorm - crop.xMinNorm)
                 val fullYNorm = crop.yMinNorm + (ly.coerceIn(0.0, 1000.0) / 1000.0) * (crop.yMaxNorm - crop.yMinNorm)
                 val px = ((fullXNorm / 1000.0) * rw.toDouble()).toFloat().coerceIn(6f, (rw - 6).toFloat())
