@@ -24,8 +24,16 @@ class ScreenCapturePermissionActivity : Activity() {
             requested = true
             try {
                 val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    // Android 14+: default consent dialog to ENTIRE SCREEN instead of "Share a single app"!
+                    mgr.createScreenCaptureIntent(
+                        android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay()
+                    )
+                } else {
+                    mgr.createScreenCaptureIntent()
+                }
                 @Suppress("DEPRECATION")
-                startActivityForResult(mgr.createScreenCaptureIntent(), REQ_CAPTURE)
+                startActivityForResult(captureIntent, REQ_CAPTURE)
             } catch (_: Throwable) {
                 notifyDenied()
                 finish()

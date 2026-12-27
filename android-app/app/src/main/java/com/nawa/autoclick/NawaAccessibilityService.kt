@@ -439,7 +439,7 @@ class NawaAccessibilityService : AccessibilityService() {
         return try {
             val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val b = wm.currentWindowMetrics.bounds
+                val b = wm.maximumWindowMetrics.bounds
                 Pair(b.width().coerceAtLeast(1), b.height().coerceAtLeast(1))
             } else {
                 val dm = DisplayMetrics()
@@ -1831,9 +1831,8 @@ class NawaAccessibilityService : AccessibilityService() {
                                     val nh = (soft.height * (maxW.toFloat() / soft.width)).toInt().coerceAtLeast(1)
                                     Bitmap.createScaledBitmap(soft, maxW, nh, true)
                                 } else soft
-                                if (drawRuler) {
-                                    NawaLiveScreenCapture.saveCleanFrameForZoom(resized)
-                                }
+                                // ALWAYS save clean full-display copy for zoom crop regardless of drawRuler
+                                NawaLiveScreenCapture.saveCleanFrameForZoom(resized)
                                 val calibrated = if (drawRuler) {
                                     NawaLiveScreenCapture.annotateBitmapForVision(resized, nodesJson, screenW, screenH)
                                 } else resized

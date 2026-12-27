@@ -4164,10 +4164,10 @@ async function createApp() {
         '- أنتِ لستِ شات البرمجة أو المساعد النصي! يُمنع منعاً باتاً كتابة أي سكربت أو كود أو HTML أو CSS أو JSON أو markdown أو معاينة أو محرر أوامر أو Overlord HUD أو اقتراحات جانبية أو روابط.',
         '- إذا طلب المستخدم الضغط على "زر" أو "أيقونة" أو "عنصر" أو قال "أبغا زر..." أثناء وجوده على الشاشة، المقصود الضغط على الزر الموجود فعلاً على الشاشة — لا تصمّمي زراً أبداً!',
         '- نفّذي ما طلبه المستخدم بالضبط وحده فقط! إذا طلب الضغط على زر معين، اضغطي عليه مباشرة ولا تضغطي أي شيء آخر قبله أو بعده.',
-        'قوانين التصويب الدقيق (حاسمة لمنع الضغط فوق أو تحت الزر):',
-        '- الصورة تحتوي مسطرة 0..1000 على الأعلى (X) واليسار واليمين (Y) مع خطوط إرشادية خفيفة كل 100 — استخدمي المسطرة اليمنى واليسرى معاً للتحقق من Y بالضبط!',
-        '- إذا كان العنصر المطلوب له رقم #N واضح ومطابق تماماً في قائمة screenSnapshot.nodes، مرّري elementId: N (هذا يضغط منتصف الزر بالبكسل الحقيقي مباشرةً!).',
-        '- إذا لم يكن له #N مطابق (مثل WebView أو أيقونة أو لعبة أو فيديو)، مرّري action: "tap" مع xNorm و yNorm (0..1000) في المركز البصري الحقيقي للزر/الأيقونة نفسه (وليس فوقه أو تحته أو على الهامش الفارغ!) مع text يصف العنصر بدقة.',
+        'قوانين التصويب الدقيق (حاسمة لمنع الضغط فوق أو تحت أو بجانب الزر):',
+        '- الصورة المرفقة هي لقطة شاشة كاملة ونقية 100% بدون أي خطوط أو أرقام مرسومة عليها — اعتمدي عليها مباشرةً لتحديد الموقع البصري الحقيقي بدقة.',
+        '- قائمة screenSnapshot.nodes هي مرجع نصي لمراكز عناصر أندرويد (مع order #N والإحداثيات xNorm/yNorm). مرّري elementId: N فقط إذا كان نص العنصر في القائمة مطابقاً حرفياً للزر المطلوب!',
+        '- إذا لم يوجد عنصر مطابق حرفياً في القائمة (أيقونة، WebView، لعبة، فيديو، زر غير مُسمّى)، مرّري action: "tap" مع xNorm و yNorm (0..1000) في المركز البصري الحقيقي للزر/الأيقونة نفسه مع text يصف العنصر بدقة (ولا تخمّني أبداً وسط الشاشة أو زراً عشوائياً!).',
         '- للبحث داخل التطبيق المفتوح: إذا ظهر مربع كتابة أو أيقونة عدسة، استخدمي action: "search" بنص البحث أو اضغطي أولاً على أيقونة العدسة.',
         '- عند وجود أكثر من خطوة صريحة (مثل "افتح يوتيوب ثم ابحث...") نفّذي الخطوة الحالية فقط وأضيفي [[SKYDIVE_CONTINUE]] فقط إذا بقيت خطوة أخرى لم تُنفَّذ بعد.',
         smartStopRulesBlock,
@@ -4377,19 +4377,19 @@ async function createApp() {
       const groundTargetVisually = async (targetDesc: string, minConfidence = 0.25) => {
         if (!validLiveFrame || abortCtrl.signal.aborted) return { found: false as const };
         const locatorPrompt = [
-          'You are a precision Android UI tap locator.',
-          'Coordinates use 0..1000 across the FULL screenshot (x=0 left, x=1000 right, y=0 top, y=1000 bottom).',
-          'The image has teal 0..1000 ruler ticks on TOP (X), LEFT (Y), AND RIGHT (Y) edges with faint horizontal/vertical hairlines every 100. Cross-check the element Y position against BOTH the LEFT and RIGHT Y rulers so you NEVER hit above or below the target!',
-          'Ignore any #N helper badges and faint hairlines when measuring the actual button/icon.',
+          'You are a precision Android UI visual grounding model.',
+          'This screenshot is 100% CLEAN and UNALTERED full phone display.',
+          'Use normalized coordinates in 0..1000 across the ENTIRE image: [ymin, xmin, ymax, xmax] where (0,0) is top-left and (1000,1000) is bottom-right.',
           `App: ${String(screenSnapshot?.appLabel || screenSnapshot?.appPackage || 'screen')}`,
           `User command: "${effectivePrompt.slice(0, 260)}"`,
           `Target to tap: "${targetDesc.slice(0, 200)}"`,
           'Rules:',
-          '1. Wrap box_2d: [ymin, xmin, ymax, xmax] tightly around ONLY the visible clickable button, icon glyph, toggle, search bar, or text label itself — DO NOT include empty padding, row margins, channel avatars, or sibling labels above/below it!',
+          '1. Wrap box_2d: [ymin, xmin, ymax, xmax] tightly around ONLY the visible clickable button, icon glyph, toggle, search bar, or text label itself — DO NOT include empty padding, full container rows, avatars, or neighbor buttons above/below it!',
           '2. Compute xNorm=(xmin+xmax)/2 and yNorm=(ymin+ymax)/2 at the exact visual center of that button/icon.',
           '3. For search requests, target the search input or magnifying-glass icon.',
           '4. For videos/shorts/reels, target the dead center of the thumbnail card (skip ads).',
-          '5. Return ONLY strict JSON: {"found":boolean,"box_2d":[ymin,xmin,ymax,xmax],"xNorm":number,"yNorm":number,"confidence":number,"matchedLabel":string}',
+          '5. If the requested target is NOT clearly visible on screen, return {"found":false} — NEVER guess a random button or the screen center!',
+          '6. Return ONLY strict JSON: {"found":boolean,"box_2d":[ymin,xmin,ymax,xmax],"xNorm":number,"yNorm":number,"confidence":number,"matchedLabel":string}',
         ].join('\n');
 
         const parseLoc = (rawText: string) => {
@@ -4413,6 +4413,8 @@ async function createApp() {
               boxH = ymax - ymin;
             }
           }
+          // Reject giant full-screen container hallucinations instead of clicking screen center
+          if (boxW > 900 && boxH > 800) return { found: false as const };
           const conf = Number(parsed.confidence ?? 0.72);
           if (!Number.isFinite(xn) || !Number.isFinite(yn)) return { found: false as const };
           if (xn > 0 && xn <= 1) xn *= 1000;
@@ -4470,30 +4472,51 @@ async function createApp() {
         const actType = String(act.action || '').toLowerCase();
         if (!isTapLike(actType)) continue;
 
-        // Stage 1: elementId (#N)
+        // Stage 1: elementId (#N) — cross-verify node size AND label overlap since main screenshot is clean (no #N badges drawn)
         const elId = Number(act.elementId);
         if (Number.isFinite(elId) && elId > 0 && snapNodesList.length > 0) {
           const matchedNode = snapNodesList.find((n, idx) => (typeof n?.order === 'number' ? n.order : idx + 1) === Math.floor(elId));
           if (matchedNode) {
-            const cx = Number(matchedNode.centerX || 0);
-            const cy = Number(matchedNode.centerY || 0);
-            const xn = typeof matchedNode.xNorm === 'number' ? matchedNode.xNorm : snapSw > 1 && cx > 0 ? Math.round((cx / snapSw) * 1000) : NaN;
-            const yn = typeof matchedNode.yNorm === 'number' ? matchedNode.yNorm : snapSh > 1 && cy > 0 ? Math.round((cy / snapSh) * 1000) : NaN;
-            if (cx > 0 && cy > 0) {
-              act.x = Math.round(cx);
-              act.y = Math.round(cy);
+            const boxRx = /\[(\d+),(\d+)\]\[(\d+),(\d+)\]/;
+            let nodeAreaOk = true;
+            if (snapSw > 1 && snapSh > 1 && typeof matchedNode.bounds === 'string') {
+              const bm = matchedNode.bounds.match(boxRx);
+              if (bm) {
+                const area = (Number(bm[3]) - Number(bm[1])) * (Number(bm[4]) - Number(bm[2]));
+                if (area > snapSw * snapSh * 0.45) nodeAreaOk = false;
+              }
             }
-            if (Number.isFinite(xn) && Number.isFinite(yn)) {
-              act.xNorm = xn;
-              act.yNorm = yn;
+            const wantedText = normalizeArText(String(act.text || act.note || ''));
+            const nodeTexts = [matchedNode.text, matchedNode.desc, matchedNode.hint]
+              .map((v) => normalizeArText(String(v || '')))
+              .filter(Boolean);
+            const labelOk =
+              !wantedText ||
+              nodeTexts.length === 0 ||
+              nodeTexts.some((nt) => nt === wantedText || nt.includes(wantedText) || wantedText.includes(nt));
+            if (nodeAreaOk && labelOk) {
+              const cx = Number(matchedNode.centerX || 0);
+              const cy = Number(matchedNode.centerY || 0);
+              const xn = typeof matchedNode.xNorm === 'number' ? matchedNode.xNorm : snapSw > 1 && cx > 0 ? Math.round((cx / snapSw) * 1000) : NaN;
+              const yn = typeof matchedNode.yNorm === 'number' ? matchedNode.yNorm : snapSh > 1 && cy > 0 ? Math.round((cy / snapSh) * 1000) : NaN;
+              if (cx > 0 && cy > 0) {
+                act.x = Math.round(cx);
+                act.y = Math.round(cy);
+              }
+              if (Number.isFinite(xn) && Number.isFinite(yn)) {
+                act.xNorm = xn;
+                act.yNorm = yn;
+              }
+              if (!act.text && (matchedNode.text || matchedNode.desc)) {
+                act.text = String(matchedNode.text || matchedNode.desc).slice(0, 60);
+              }
+              if (actType === 'tap_text') act.action = 'tap';
+              act.needsZoomRefine = false;
+              act.groundSource = 'element_id';
+              continue;
             }
-            if (!act.text && (matchedNode.text || matchedNode.desc)) {
-              act.text = String(matchedNode.text || matchedNode.desc).slice(0, 60);
-            }
-            if (actType === 'tap_text') act.action = 'tap';
-            act.needsZoomRefine = false;
-            act.groundSource = 'element_id';
-            continue;
+            // Reject mismatched/giant hallucinated elementId so Stage 2 / Stage 3 visual grounding takes over cleanly
+            delete act.elementId;
           }
         }
 

@@ -1218,14 +1218,19 @@ class NawaOverlayService : Service() {
         return true
     }
 
-    private fun resolveCoord(raw: Double, norm: Double, realMax: Int): Float {
+    private fun resolveCoord(raw: Double, norm: Double, realMax: Int, otherNorm: Double = Double.NaN): Float {
         if (!norm.isNaN() && norm >= 0.0) {
-            // Support both 0..1 fractional coordinates and 0..1000 normalized ruler coordinates
-            val frac = if (norm > 0.0 && norm <= 1.0) norm else norm.coerceIn(0.0, 1000.0) / 1000.0
+            // Treat 0..1 as fractional ONLY when BOTH axes look fractional (never map xNorm=1 to 100% right edge!)
+            val pairLooksFractional = norm in 0.0..1.0 && (otherNorm.isNaN() || otherNorm in 0.0..1.0)
+            val frac = if (pairLooksFractional && (norm < 1.0 || (!otherNorm.isNaN() && otherNorm < 1.0))) {
+                norm
+            } else {
+                norm.coerceIn(0.0, 1000.0) / 1000.0
+            }
             return (frac * realMax).toFloat().coerceIn(6f, (realMax - 6).toFloat())
         }
         if (!raw.isNaN() && raw >= 0.0) {
-            if (raw > 0.0 && raw <= 1.0) {
+            if (raw > 0.0 && raw < 1.0) {
                 return (raw * realMax).toFloat().coerceIn(6f, (realMax - 6).toFloat())
             }
             return raw.toFloat().coerceIn(6f, (realMax - 6).toFloat())
@@ -1351,20 +1356,65 @@ class NawaOverlayService : Service() {
         val snapW = screenSnap?.optInt("screenWidth", 0) ?: 0
         val snapH = screenSnap?.optInt("screenHeight", 0) ?: 0
         return try {
-            // PRIMARY (TRUE SKYDIVE): Continuous MediaProjection VirtualDisplay live stream!
-            // Zero Accessibility takeScreenshot rate limits, instant clean 1080p frame annotated with 0..1000 ruler + #N SoM tags!
+            // PRIMARY (Android 11+): AccessibilityService.takeScreenshot()!
+            // Guarantees exact full physical display in the EXACT coordinate space of dispatchGesture() & getBoundsInScreen()
+            // — immune to Android 14+ single-app MediaProjection trap, stale buffers, rotation letterboxing, and rowStride skew!
+            // Send 100% CLEAN, UNOBSTRUCTED frame (drawRuler = false) so Gemini's native box_2d grounding hits dead-center!
+            if (a11y != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                var shot = runWithOverlayHidden(260L) {
+                    a11y.captureScreenshotBase64(1080, 84, false, snapNodes, snapW, snapH)
+                }
+                if (!shot.isNullOrBlank()) {
+                    lastFrameSourceMode = "accessibility_screenshot"
+                    return shot
+                }
+                // One clean retry if Android rate-limited or transient failure
+                if (a11y.lastScreenshotStatus != "requires_android_11") {
+                    if (NawaLiveScreenCapture.isActive()) {
+                        val seqBefore = NawaLiveScreenCapture.getLatestFrameSeq()
+                        val liveFallback = runWithOverlayHidden(180L) {
+                            NawaLiveScreenCapture.captureFreshFrameBase64(
+                                afterSeq = seqBefore,
+                                maxW = 1080,
+                                quality = 84,
+                                timeoutMs = 820L,
+                                nodesJson = snapNodes,
+                                screenW = snapW,
+                                screenH = snapH,
+                                drawOverlay = false,
+                                context = this
+                            )
+                        }
+                        if (!liveFallback.isNullOrBlank()) {
+                            lastFrameSourceMode = "media_projection_live"
+                            return liveFallback
+                        }
+                    }
+                    val delayMs = if (a11y.lastScreenshotStatus == "rate_limited") 1120L else 420L
+                    try { Thread.sleep(delayMs) } catch (_: Throwable) {}
+                    shot = runWithOverlayHidden(280L) {
+                        a11y.captureScreenshotBase64(1080, 84, false, snapNodes, snapW, snapH)
+                    }
+                    if (!shot.isNullOrBlank()) {
+                        lastFrameSourceMode = "accessibility_screenshot"
+                        return shot
+                    }
+                }
+            }
+            // FALLBACK (Android < 11 or Accessibility unavailable): validated MediaProjection live stream (clean frame!)
             if (NawaLiveScreenCapture.isActive()) {
                 val seqBeforeHide = NawaLiveScreenCapture.getLatestFrameSeq()
                 val liveShot = runWithOverlayHidden(180L) {
                     NawaLiveScreenCapture.captureFreshFrameBase64(
                         afterSeq = seqBeforeHide,
                         maxW = 1080,
-                        quality = 82,
-                        timeoutMs = 780L,
+                        quality = 84,
+                        timeoutMs = 820L,
                         nodesJson = snapNodes,
                         screenW = snapW,
                         screenH = snapH,
-                        drawOverlay = true
+                        drawOverlay = false,
+                        context = this
                     )
                 }
                 if (!liveShot.isNullOrBlank()) {
@@ -1372,22 +1422,7 @@ class NawaOverlayService : Service() {
                     return liveShot
                 }
             }
-            // FALLBACK: AccessibilityService.takeScreenshot() (Android 11+) with 0..1000 ruler + #N SoM tags!
-            if (a11y == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
-            lastFrameSourceMode = "accessibility_snapshot"
-            var shot = runWithOverlayHidden(300L) {
-                a11y.captureScreenshotBase64(1080, 82, true, snapNodes, snapW, snapH)
-            }
-            var retries = 0
-            while (shot.isNullOrBlank() && retries < 2 && a11y.lastScreenshotStatus != "requires_android_11") {
-                val delayMs = if (a11y.lastScreenshotStatus == "rate_limited") 1150L else 480L
-                try { Thread.sleep(delayMs) } catch (_: Throwable) {}
-                shot = runWithOverlayHidden(320L) {
-                    a11y.captureScreenshotBase64(1080, 82, true, snapNodes, snapW, snapH)
-                }
-                retries++
-            }
-            shot
+            null
         } finally {
             NawaVisualCursor.setTemporarilyHidden(false)
         }
@@ -1515,9 +1550,9 @@ class NawaOverlayService : Service() {
                         put("screenSnapshot", effectiveSnap)
                         if (!shotB64.isNullOrBlank()) {
                             val srcLabel = if (lastFrameSourceMode == "media_projection_live") {
-                                "البث الحي المباشر لشاشة الهاتف (سكاي دايف — خطوة $step)"
+                                "البث الحي المباشر للشاشة (سكاي دايف — خطوة $step)"
                             } else {
-                                "شاشة الهاتف المباشرة (سكاي دايف — خطوة $step)"
+                                "لقطة الشاشة الكاملة المطابقة للإحداثيات (سكاي دايف — خطوة $step)"
                             }
                             put(
                                 "liveFrame",
@@ -2196,16 +2231,19 @@ class NawaOverlayService : Service() {
                 "tap", "double_tap", "long_press" -> {
                     if (a11y != null) {
                         val (rw, rh) = a11y.getRealScreenSize()
+                        val rawXNorm = act.optDouble("xNorm", Double.NaN)
+                        val rawYNorm = act.optDouble("yNorm", Double.NaN)
                         val elHit = resolveElementNodeCoords(act)
-                        var x = resolveCoord(act.optDouble("x", Double.NaN), act.optDouble("xNorm", Double.NaN), rw)
-                        var y = resolveCoord(act.optDouble("y", Double.NaN), act.optDouble("yNorm", Double.NaN), rh)
-                        if (elHit != null && (x < 0f || y < 0f || act.optInt("elementId", -1) > 0)) {
+                        var x = resolveCoord(act.optDouble("x", Double.NaN), rawXNorm, rw, rawYNorm)
+                        var y = resolveCoord(act.optDouble("y", Double.NaN), rawYNorm, rh, rawXNorm)
+                        val groundSrc = act.optString("groundSource", "")
+                        // NEVER let a stale/wrong elementId overwrite visually grounded coordinates!
+                        if (elHit != null && (x < 0f || y < 0f || groundSrc == "element_id")) {
                             x = elHit.first
                             y = elHit.second
                         }
                         val holdDur = act.optLong("durationMs", 780L).coerceIn(600L, 3500L)
-                        val groundSrc = act.optString("groundSource", "")
-                        val isExactNode = groundSrc == "element_id" || groundSrc == "node_exact" || act.optInt("elementId", -1) > 0
+                        val isExactNode = groundSrc == "element_id" || groundSrc == "node_exact"
                         if (x >= 0f && y >= 0f && !isExactNode && act.optBoolean("needsZoomRefine", false)) {
                             NawaVisualCursor.showStatus(this, "🎯 أدقّق التصويب...", 1600L)
                             val refined = refineTapWithZoomCrop(act, userPrompt, rw, rh, x, y)
@@ -2213,6 +2251,16 @@ class NawaOverlayService : Service() {
                                 x = refined.first
                                 y = refined.second
                             }
+                        }
+                        if (x >= 0f && y >= 0f) {
+                            val pxNorm = ((x / rw.coerceAtLeast(1).toFloat()) * 1000f).toInt().coerceIn(0, 1000)
+                            val pyNorm = ((y / rh.coerceAtLeast(1).toFloat()) * 1000f).toInt().coerceIn(0, 1000)
+                            val srcAr = when (lastFrameSourceMode) {
+                                "accessibility_screenshot" -> "شاشة كاملة"
+                                "media_projection_live" -> "بث مباشر"
+                                else -> "عناصر"
+                            }
+                            updateLiveStatus("🎯 ($pxNorm,$pyNorm) • $srcAr")
                         }
                         runWithOverlayHidden(150L) {
                             if (x >= 0f && y >= 0f) {
@@ -2241,10 +2289,14 @@ class NawaOverlayService : Service() {
                 "swipe" -> {
                     if (a11y != null) {
                         val (rw, rh) = a11y.getRealScreenSize()
-                        val x1 = resolveCoord(act.optDouble("x", Double.NaN), act.optDouble("xNorm", Double.NaN), rw)
-                        val y1 = resolveCoord(act.optDouble("y", Double.NaN), act.optDouble("yNorm", Double.NaN), rh)
-                        val x2 = resolveCoord(act.optDouble("x2", Double.NaN), act.optDouble("x2Norm", Double.NaN), rw)
-                        val y2 = resolveCoord(act.optDouble("y2", Double.NaN), act.optDouble("y2Norm", Double.NaN), rh)
+                        val xn1 = act.optDouble("xNorm", Double.NaN)
+                        val yn1 = act.optDouble("yNorm", Double.NaN)
+                        val xn2 = act.optDouble("x2Norm", Double.NaN)
+                        val yn2 = act.optDouble("y2Norm", Double.NaN)
+                        val x1 = resolveCoord(act.optDouble("x", Double.NaN), xn1, rw, yn1)
+                        val y1 = resolveCoord(act.optDouble("y", Double.NaN), yn1, rh, xn1)
+                        val x2 = resolveCoord(act.optDouble("x2", Double.NaN), xn2, rw, yn2)
+                        val y2 = resolveCoord(act.optDouble("y2", Double.NaN), yn2, rh, xn2)
                         if (x1 >= 0f && y1 >= 0f && x2 >= 0f && y2 >= 0f) {
                             runWithOverlayHidden(140L) {
                                 a11y.performSwipeNow(x1, y1, x2, y2, act.optLong("durationMs", 460L).coerceIn(280L, 1200L), "سحب")
@@ -2259,8 +2311,10 @@ class NawaOverlayService : Service() {
                     val txt = act.optString("text", "").trim()
                     if (a11y != null) {
                         val (rw, rh) = a11y.getRealScreenSize()
-                        val fx = resolveCoord(act.optDouble("x", Double.NaN), act.optDouble("xNorm", Double.NaN), rw)
-                        val fy = resolveCoord(act.optDouble("y", Double.NaN), act.optDouble("yNorm", Double.NaN), rh)
+                        val rawXn = act.optDouble("xNorm", Double.NaN)
+                        val rawYn = act.optDouble("yNorm", Double.NaN)
+                        val fx = resolveCoord(act.optDouble("x", Double.NaN), rawXn, rw, rawYn)
+                        val fy = resolveCoord(act.optDouble("y", Double.NaN), rawYn, rh, rawXn)
                         runWithOverlayHidden(150L) {
                             val byText = if (txt.isNotEmpty()) a11y.tapTextNow(txt) != null else false
                             if (byText) {

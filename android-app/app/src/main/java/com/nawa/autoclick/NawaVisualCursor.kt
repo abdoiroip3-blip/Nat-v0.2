@@ -45,7 +45,7 @@ object NawaVisualCursor {
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val b = wm.currentWindowMetrics.bounds
+                val b = wm.maximumWindowMetrics.bounds
                 Pair(b.width().coerceAtLeast(1), b.height().coerceAtLeast(1))
             } else {
                 val dm = android.util.DisplayMetrics()

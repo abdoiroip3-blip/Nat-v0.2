@@ -916,7 +916,7 @@ class NawaAccessibilityService : AccessibilityService() {
         return try {
             val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val b = wm.currentWindowMetrics.bounds
+                val b = wm.maximumWindowMetrics.bounds
                 Pair(b.width().coerceAtLeast(1), b.height().coerceAtLeast(1))
             } else {
                 val dm = DisplayMetrics()
@@ -2308,9 +2308,8 @@ class NawaAccessibilityService : AccessibilityService() {
                                     val nh = (soft.height * (maxW.toFloat() / soft.width)).toInt().coerceAtLeast(1)
                                     Bitmap.createScaledBitmap(soft, maxW, nh, true)
                                 } else soft
-                                if (drawRuler) {
-                                    NawaLiveScreenCapture.saveCleanFrameForZoom(resized)
-                                }
+                                // ALWAYS save clean full-display copy for zoom crop regardless of drawRuler
+                                NawaLiveScreenCapture.saveCleanFrameForZoom(resized)
                                 val calibrated = if (drawRuler) {
                                     NawaLiveScreenCapture.annotateBitmapForVision(resized, nodesJson, screenW, screenH)
                                 } else resized
@@ -4491,14 +4490,19 @@ class NawaOverlayService : Service() {
         return true
     }
 
-    private fun resolveCoord(raw: Double, norm: Double, realMax: Int): Float {
+    private fun resolveCoord(raw: Double, norm: Double, realMax: Int, otherNorm: Double = Double.NaN): Float {
         if (!norm.isNaN() && norm >= 0.0) {
-            // Support both 0..1 fractional coordinates and 0..1000 normalized ruler coordinates
-            val frac = if (norm > 0.0 && norm <= 1.0) norm else norm.coerceIn(0.0, 1000.0) / 1000.0
+            // Treat 0..1 as fractional ONLY when BOTH axes look fractional (never map xNorm=1 to 100% right edge!)
+            val pairLooksFractional = norm in 0.0..1.0 && (otherNorm.isNaN() || otherNorm in 0.0..1.0)
+            val frac = if (pairLooksFractional && (norm < 1.0 || (!otherNorm.isNaN() && otherNorm < 1.0))) {
+                norm
+            } else {
+                norm.coerceIn(0.0, 1000.0) / 1000.0
+            }
             return (frac * realMax).toFloat().coerceIn(6f, (realMax - 6).toFloat())
         }
         if (!raw.isNaN() && raw >= 0.0) {
-            if (raw > 0.0 && raw <= 1.0) {
+            if (raw > 0.0 && raw < 1.0) {
                 return (raw * realMax).toFloat().coerceIn(6f, (realMax - 6).toFloat())
             }
             return raw.toFloat().coerceIn(6f, (realMax - 6).toFloat())
@@ -4624,20 +4628,65 @@ class NawaOverlayService : Service() {
         val snapW = screenSnap?.optInt("screenWidth", 0) ?: 0
         val snapH = screenSnap?.optInt("screenHeight", 0) ?: 0
         return try {
-            // PRIMARY (TRUE SKYDIVE): Continuous MediaProjection VirtualDisplay live stream!
-            // Zero Accessibility takeScreenshot rate limits, instant clean 1080p frame annotated with 0..1000 ruler + #N SoM tags!
+            // PRIMARY (Android 11+): AccessibilityService.takeScreenshot()!
+            // Guarantees exact full physical display in the EXACT coordinate space of dispatchGesture() & getBoundsInScreen()
+            // — immune to Android 14+ single-app MediaProjection trap, stale buffers, rotation letterboxing, and rowStride skew!
+            // Send 100% CLEAN, UNOBSTRUCTED frame (drawRuler = false) so Gemini's native box_2d grounding hits dead-center!
+            if (a11y != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                var shot = runWithOverlayHidden(260L) {
+                    a11y.captureScreenshotBase64(1080, 84, false, snapNodes, snapW, snapH)
+                }
+                if (!shot.isNullOrBlank()) {
+                    lastFrameSourceMode = "accessibility_screenshot"
+                    return shot
+                }
+                // One clean retry if Android rate-limited or transient failure
+                if (a11y.lastScreenshotStatus != "requires_android_11") {
+                    if (NawaLiveScreenCapture.isActive()) {
+                        val seqBefore = NawaLiveScreenCapture.getLatestFrameSeq()
+                        val liveFallback = runWithOverlayHidden(180L) {
+                            NawaLiveScreenCapture.captureFreshFrameBase64(
+                                afterSeq = seqBefore,
+                                maxW = 1080,
+                                quality = 84,
+                                timeoutMs = 820L,
+                                nodesJson = snapNodes,
+                                screenW = snapW,
+                                screenH = snapH,
+                                drawOverlay = false,
+                                context = this
+                            )
+                        }
+                        if (!liveFallback.isNullOrBlank()) {
+                            lastFrameSourceMode = "media_projection_live"
+                            return liveFallback
+                        }
+                    }
+                    val delayMs = if (a11y.lastScreenshotStatus == "rate_limited") 1120L else 420L
+                    try { Thread.sleep(delayMs) } catch (_: Throwable) {}
+                    shot = runWithOverlayHidden(280L) {
+                        a11y.captureScreenshotBase64(1080, 84, false, snapNodes, snapW, snapH)
+                    }
+                    if (!shot.isNullOrBlank()) {
+                        lastFrameSourceMode = "accessibility_screenshot"
+                        return shot
+                    }
+                }
+            }
+            // FALLBACK (Android < 11 or Accessibility unavailable): validated MediaProjection live stream (clean frame!)
             if (NawaLiveScreenCapture.isActive()) {
                 val seqBeforeHide = NawaLiveScreenCapture.getLatestFrameSeq()
                 val liveShot = runWithOverlayHidden(180L) {
                     NawaLiveScreenCapture.captureFreshFrameBase64(
                         afterSeq = seqBeforeHide,
                         maxW = 1080,
-                        quality = 82,
-                        timeoutMs = 780L,
+                        quality = 84,
+                        timeoutMs = 820L,
                         nodesJson = snapNodes,
                         screenW = snapW,
                         screenH = snapH,
-                        drawOverlay = true
+                        drawOverlay = false,
+                        context = this
                     )
                 }
                 if (!liveShot.isNullOrBlank()) {
@@ -4645,22 +4694,7 @@ class NawaOverlayService : Service() {
                     return liveShot
                 }
             }
-            // FALLBACK: AccessibilityService.takeScreenshot() (Android 11+) with 0..1000 ruler + #N SoM tags!
-            if (a11y == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
-            lastFrameSourceMode = "accessibility_snapshot"
-            var shot = runWithOverlayHidden(300L) {
-                a11y.captureScreenshotBase64(1080, 82, true, snapNodes, snapW, snapH)
-            }
-            var retries = 0
-            while (shot.isNullOrBlank() && retries < 2 && a11y.lastScreenshotStatus != "requires_android_11") {
-                val delayMs = if (a11y.lastScreenshotStatus == "rate_limited") 1150L else 480L
-                try { Thread.sleep(delayMs) } catch (_: Throwable) {}
-                shot = runWithOverlayHidden(320L) {
-                    a11y.captureScreenshotBase64(1080, 82, true, snapNodes, snapW, snapH)
-                }
-                retries++
-            }
-            shot
+            null
         } finally {
             NawaVisualCursor.setTemporarilyHidden(false)
         }
@@ -4788,9 +4822,9 @@ class NawaOverlayService : Service() {
                         put("screenSnapshot", effectiveSnap)
                         if (!shotB64.isNullOrBlank()) {
                             val srcLabel = if (lastFrameSourceMode == "media_projection_live") {
-                                "البث الحي المباشر لشاشة الهاتف (سكاي دايف — خطوة $step)"
+                                "البث الحي المباشر للشاشة (سكاي دايف — خطوة $step)"
                             } else {
-                                "شاشة الهاتف المباشرة (سكاي دايف — خطوة $step)"
+                                "لقطة الشاشة الكاملة المطابقة للإحداثيات (سكاي دايف — خطوة $step)"
                             }
                             put(
                                 "liveFrame",
@@ -5469,16 +5503,19 @@ class NawaOverlayService : Service() {
                 "tap", "double_tap", "long_press" -> {
                     if (a11y != null) {
                         val (rw, rh) = a11y.getRealScreenSize()
+                        val rawXNorm = act.optDouble("xNorm", Double.NaN)
+                        val rawYNorm = act.optDouble("yNorm", Double.NaN)
                         val elHit = resolveElementNodeCoords(act)
-                        var x = resolveCoord(act.optDouble("x", Double.NaN), act.optDouble("xNorm", Double.NaN), rw)
-                        var y = resolveCoord(act.optDouble("y", Double.NaN), act.optDouble("yNorm", Double.NaN), rh)
-                        if (elHit != null && (x < 0f || y < 0f || act.optInt("elementId", -1) > 0)) {
+                        var x = resolveCoord(act.optDouble("x", Double.NaN), rawXNorm, rw, rawYNorm)
+                        var y = resolveCoord(act.optDouble("y", Double.NaN), rawYNorm, rh, rawXNorm)
+                        val groundSrc = act.optString("groundSource", "")
+                        // NEVER let a stale/wrong elementId overwrite visually grounded coordinates!
+                        if (elHit != null && (x < 0f || y < 0f || groundSrc == "element_id")) {
                             x = elHit.first
                             y = elHit.second
                         }
                         val holdDur = act.optLong("durationMs", 780L).coerceIn(600L, 3500L)
-                        val groundSrc = act.optString("groundSource", "")
-                        val isExactNode = groundSrc == "element_id" || groundSrc == "node_exact" || act.optInt("elementId", -1) > 0
+                        val isExactNode = groundSrc == "element_id" || groundSrc == "node_exact"
                         if (x >= 0f && y >= 0f && !isExactNode && act.optBoolean("needsZoomRefine", false)) {
                             NawaVisualCursor.showStatus(this, "🎯 أدقّق التصويب...", 1600L)
                             val refined = refineTapWithZoomCrop(act, userPrompt, rw, rh, x, y)
@@ -5486,6 +5523,16 @@ class NawaOverlayService : Service() {
                                 x = refined.first
                                 y = refined.second
                             }
+                        }
+                        if (x >= 0f && y >= 0f) {
+                            val pxNorm = ((x / rw.coerceAtLeast(1).toFloat()) * 1000f).toInt().coerceIn(0, 1000)
+                            val pyNorm = ((y / rh.coerceAtLeast(1).toFloat()) * 1000f).toInt().coerceIn(0, 1000)
+                            val srcAr = when (lastFrameSourceMode) {
+                                "accessibility_screenshot" -> "شاشة كاملة"
+                                "media_projection_live" -> "بث مباشر"
+                                else -> "عناصر"
+                            }
+                            updateLiveStatus("🎯 ($pxNorm,$pyNorm) • $srcAr")
                         }
                         runWithOverlayHidden(150L) {
                             if (x >= 0f && y >= 0f) {
@@ -5514,10 +5561,14 @@ class NawaOverlayService : Service() {
                 "swipe" -> {
                     if (a11y != null) {
                         val (rw, rh) = a11y.getRealScreenSize()
-                        val x1 = resolveCoord(act.optDouble("x", Double.NaN), act.optDouble("xNorm", Double.NaN), rw)
-                        val y1 = resolveCoord(act.optDouble("y", Double.NaN), act.optDouble("yNorm", Double.NaN), rh)
-                        val x2 = resolveCoord(act.optDouble("x2", Double.NaN), act.optDouble("x2Norm", Double.NaN), rw)
-                        val y2 = resolveCoord(act.optDouble("y2", Double.NaN), act.optDouble("y2Norm", Double.NaN), rh)
+                        val xn1 = act.optDouble("xNorm", Double.NaN)
+                        val yn1 = act.optDouble("yNorm", Double.NaN)
+                        val xn2 = act.optDouble("x2Norm", Double.NaN)
+                        val yn2 = act.optDouble("y2Norm", Double.NaN)
+                        val x1 = resolveCoord(act.optDouble("x", Double.NaN), xn1, rw, yn1)
+                        val y1 = resolveCoord(act.optDouble("y", Double.NaN), yn1, rh, xn1)
+                        val x2 = resolveCoord(act.optDouble("x2", Double.NaN), xn2, rw, yn2)
+                        val y2 = resolveCoord(act.optDouble("y2", Double.NaN), yn2, rh, xn2)
                         if (x1 >= 0f && y1 >= 0f && x2 >= 0f && y2 >= 0f) {
                             runWithOverlayHidden(140L) {
                                 a11y.performSwipeNow(x1, y1, x2, y2, act.optLong("durationMs", 460L).coerceIn(280L, 1200L), "سحب")
@@ -5532,8 +5583,10 @@ class NawaOverlayService : Service() {
                     val txt = act.optString("text", "").trim()
                     if (a11y != null) {
                         val (rw, rh) = a11y.getRealScreenSize()
-                        val fx = resolveCoord(act.optDouble("x", Double.NaN), act.optDouble("xNorm", Double.NaN), rw)
-                        val fy = resolveCoord(act.optDouble("y", Double.NaN), act.optDouble("yNorm", Double.NaN), rh)
+                        val rawXn = act.optDouble("xNorm", Double.NaN)
+                        val rawYn = act.optDouble("yNorm", Double.NaN)
+                        val fx = resolveCoord(act.optDouble("x", Double.NaN), rawXn, rw, rawYn)
+                        val fy = resolveCoord(act.optDouble("y", Double.NaN), rawYn, rh, rawXn)
                         runWithOverlayHidden(150L) {
                             val byText = if (txt.isNotEmpty()) a11y.tapTextNow(txt) != null else false
                             if (byText) {
@@ -6380,6 +6433,9 @@ object NawaLiveScreenCapture {
     @Volatile private var lastEncodeMs: Long = 0L
     @Volatile private var lastEncodedB64: String? = null
     @Volatile private var lastEncodedSeq: Long = -1L
+    @Volatile private var currentRealW: Int = 0
+    @Volatile private var currentRealH: Int = 0
+    @Volatile private var currentBaseDensity: Int = 320
     @Volatile private var onStoppedCallback: (() -> Unit)? = null
 
     private val cleanZoomLock = Object()
@@ -6562,6 +6618,159 @@ object NawaLiveScreenCapture {
         return if (ts <= 0L) Long.MAX_VALUE else (System.currentTimeMillis() - ts).coerceAtLeast(0L)
     }
 
+    private fun resolveFullDisplayBounds(context: Context): Triple<Int, Int, Int> {
+        val appCtx = context.applicationContext
+        val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        val baseDensity = appCtx.resources.displayMetrics.densityDpi.coerceAtLeast(160)
+        return if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            val b = wm.maximumWindowMetrics.bounds
+            Triple(b.width().coerceAtLeast(1), b.height().coerceAtLeast(1), baseDensity)
+        } else {
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(metrics)
+            Triple(metrics.widthPixels.coerceAtLeast(1), metrics.heightPixels.coerceAtLeast(1), metrics.densityDpi.coerceAtLeast(160))
+        }
+    }
+
+    private fun attachImageListener(reader: ImageReader) {
+        val handler = bgHandler ?: return
+        reader.setOnImageAvailableListener({ ir ->
+            val img = try { ir.acquireLatestImage() } catch (_: Throwable) { null } ?: return@setOnImageAvailableListener
+            try {
+                val planes = img.planes
+                if (planes.isEmpty()) return@setOnImageAvailableListener
+                val plane = planes[0]
+                val buffer = plane.buffer
+                buffer.rewind()
+                val pixelStride = plane.pixelStride
+                val rowStride = plane.rowStride
+                val w = img.width
+                val h = img.height
+                if (w <= 0 || h <= 0 || pixelStride <= 0) return@setOnImageAvailableListener
+                val rowPadding = rowStride - pixelStride * w
+                val cleanBmp = if (rowPadding >= 0 && rowPadding % pixelStride == 0) {
+                    val paddedW = w + (rowPadding / pixelStride)
+                    val fullBmp = Bitmap.createBitmap(paddedW, h, Bitmap.Config.ARGB_8888)
+                    fullBmp.copyPixelsFromBuffer(buffer)
+                    if (paddedW != w) {
+                        val cropped = Bitmap.createBitmap(fullBmp, 0, 0, w, h)
+                        fullBmp.recycle()
+                        cropped
+                    } else {
+                        fullBmp
+                    }
+                } else {
+                    // Safe row-by-row copy when GPU pads rows to a non-multiple of pixelStride
+                    val dst = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                    val rowBytes = ByteArray(w * pixelStride)
+                    val outPixels = IntArray(w * h)
+                    for (y in 0 until h) {
+                        buffer.position(y * rowStride)
+                        buffer.get(rowBytes, 0, rowBytes.size)
+                        var off = 0
+                        val rowBase = y * w
+                        for (x in 0 until w) {
+                            val r = rowBytes[off].toInt() and 0xFF
+                            val g = rowBytes[off + 1].toInt() and 0xFF
+                            val b = rowBytes[off + 2].toInt() and 0xFF
+                            val a = rowBytes[off + 3].toInt() and 0xFF
+                            outPixels[rowBase + x] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                            off += pixelStride
+                        }
+                    }
+                    dst.setPixels(outPixels, 0, w, 0, 0, w, h)
+                    dst
+                }
+                if (!isFrameVisuallyValid(cleanBmp)) {
+                    cleanBmp.recycle()
+                    return@setOnImageAvailableListener
+                }
+                val vHash = computeLumaHash(cleanBmp)
+                val oldBmp: Bitmap?
+                synchronized(frameLock) {
+                    oldBmp = latestBitmap
+                    latestBitmap = cleanBmp
+                    latestVisualHash = vHash
+                    latestFrameTimeMs = System.currentTimeMillis()
+                    frameSeq++
+                    frameLock.notifyAll()
+                }
+                oldBmp?.recycle()
+            } catch (_: Throwable) {
+                // Skip malformed frame safely during rotation/surface transition
+            } finally {
+                try { img.close() } catch (_: Throwable) {}
+            }
+        }, handler)
+    }
+
+    private fun isFrameVisuallyValid(bmp: Bitmap): Boolean {
+        if (bmp.isRecycled || bmp.width < 64 || bmp.height < 64) return false
+        return try {
+            val cols = 12
+            val rows = 16
+            var nonZero = 0
+            var minLuma = 255
+            var maxLuma = 0
+            for (r in 0 until rows) {
+                val py = ((r + 0.5f) * bmp.height / rows).toInt().coerceIn(0, bmp.height - 1)
+                for (c in 0 until cols) {
+                    val px = ((c + 0.5f) * bmp.width / cols).toInt().coerceIn(0, bmp.width - 1)
+                    val p = bmp.getPixel(px, py)
+                    val a = (p ushr 24) and 0xFF
+                    val red = (p shr 16) and 0xFF
+                    val green = (p shr 8) and 0xFF
+                    val blue = p and 0xFF
+                    val luma = (red * 3 + green * 6 + blue) / 10
+                    if (a > 16 && (red > 4 || green > 4 || blue > 4)) nonZero++
+                    if (luma < minLuma) minLuma = luma
+                    if (luma > maxLuma) maxLuma = luma
+                }
+            }
+            // Reject completely black, transparent, or single-app frozen solid frames
+            nonZero >= 4 && (maxLuma - minLuma) >= 6
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    @Synchronized
+    private fun ensureDisplayMatchesCurrentSize(context: Context?) {
+        if (context == null || !isActive()) return
+        val vd = virtualDisplay ?: return
+        val (realW, realH, baseDensity) = resolveFullDisplayBounds(context)
+        if (realW == currentRealW && realH == currentRealH) return
+        try {
+            val maxEdge = 1080f
+            val scale = if (realW > maxEdge) maxEdge / realW.toFloat() else 1f
+            val outW = ((realW * scale).toInt() / 2 * 2).coerceAtLeast(320)
+            val outH = ((realH * scale).toInt() / 2 * 2).coerceAtLeast(320)
+            val scaledDensity = (baseDensity * scale).toInt().coerceAtLeast(120)
+            val newReader = ImageReader.newInstance(outW, outH, PixelFormat.RGBA_8888, 3)
+            attachImageListener(newReader)
+            vd.resize(outW, outH, scaledDensity)
+            vd.setSurface(newReader.surface)
+            val oldReader = imageReader
+            imageReader = newReader
+            try { oldReader?.setOnImageAvailableListener(null, null) } catch (_: Throwable) {}
+            try { oldReader?.close() } catch (_: Throwable) {}
+            currentRealW = realW
+            currentRealH = realH
+            currentBaseDensity = baseDensity
+            captureWidth = outW
+            captureHeight = outH
+            synchronized(frameLock) {
+                try { latestBitmap?.recycle() } catch (_: Throwable) {}
+                latestBitmap = null
+                latestFrameTimeMs = 0L
+                latestVisualHash = 0L
+                lastEncodedB64 = null
+                lastEncodedSeq = -1L
+            }
+        } catch (_: Throwable) {}
+    }
+
     fun start(
         context: Context,
         resultCode: Int,
@@ -6580,27 +6789,17 @@ object NawaLiveScreenCapture {
             handlerThread = thread
             bgHandler = handler
 
-            val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            val realW: Int
-            val realH: Int
-            val density = appCtx.resources.displayMetrics.densityDpi.coerceAtLeast(160)
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-                val b = wm.currentWindowMetrics.bounds
-                realW = b.width().coerceAtLeast(360)
-                realH = b.height().coerceAtLeast(640)
-            } else {
-                val metrics = DisplayMetrics()
-                @Suppress("DEPRECATION")
-                wm.defaultDisplay.getRealMetrics(metrics)
-                realW = metrics.widthPixels.coerceAtLeast(360)
-                realH = metrics.heightPixels.coerceAtLeast(640)
-            }
+            val (realW, realH, baseDensity) = resolveFullDisplayBounds(appCtx)
+            currentRealW = realW
+            currentRealH = realH
+            currentBaseDensity = baseDensity
 
             // Crisp up to 1080p scale for tiny corner Arabic/English buttons & video thumbnails
             val maxEdge = 1080f
             val scale = if (realW > maxEdge) maxEdge / realW.toFloat() else 1f
-            val outW = ((realW * scale).toInt() / 2 * 2).coerceAtLeast(360)
-            val outH = ((realH * scale).toInt() / 2 * 2).coerceAtLeast(640)
+            val outW = ((realW * scale).toInt() / 2 * 2).coerceAtLeast(320)
+            val outH = ((realH * scale).toInt() / 2 * 2).coerceAtLeast(320)
+            val scaledDensity = (baseDensity * scale).toInt().coerceAtLeast(120)
             captureWidth = outW
             captureHeight = outH
 
@@ -6613,52 +6812,13 @@ object NawaLiveScreenCapture {
                 }
             }, handler)
 
-            reader.setOnImageAvailableListener({ ir ->
-                val img = try { ir.acquireLatestImage() } catch (_: Throwable) { null } ?: return@setOnImageAvailableListener
-                try {
-                    val planes = img.planes
-                    if (planes.isEmpty()) return@setOnImageAvailableListener
-                    val plane = planes[0]
-                    val buffer = plane.buffer
-                    val pixelStride = plane.pixelStride
-                    val rowStride = plane.rowStride
-                    val w = img.width
-                    val h = img.height
-                    if (w <= 0 || h <= 0 || pixelStride <= 0) return@setOnImageAvailableListener
-                    val rowPadding = rowStride - pixelStride * w
-                    val paddedW = w + (rowPadding / pixelStride).coerceAtLeast(0)
-                    val fullBmp = Bitmap.createBitmap(paddedW, h, Bitmap.Config.ARGB_8888)
-                    fullBmp.copyPixelsFromBuffer(buffer)
-                    val cleanBmp = if (paddedW != w) {
-                        val cropped = Bitmap.createBitmap(fullBmp, 0, 0, w, h)
-                        fullBmp.recycle()
-                        cropped
-                    } else {
-                        fullBmp
-                    }
-                    val vHash = computeLumaHash(cleanBmp)
-                    val oldBmp: Bitmap?
-                    synchronized(frameLock) {
-                        oldBmp = latestBitmap
-                        latestBitmap = cleanBmp
-                        latestVisualHash = vHash
-                        latestFrameTimeMs = System.currentTimeMillis()
-                        frameSeq++
-                        frameLock.notifyAll()
-                    }
-                    oldBmp?.recycle()
-                } catch (_: Throwable) {
-                    // Skip malformed frame safely during rotation/surface transition
-                } finally {
-                    try { img.close() } catch (_: Throwable) {}
-                }
-            }, handler)
+            attachImageListener(reader)
 
             val vd = projection.createVirtualDisplay(
                 "NawaSkydiveLive",
                 outW,
                 outH,
-                density,
+                scaledDensity,
                 DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                 reader.surface,
                 null,
@@ -6822,19 +6982,22 @@ object NawaLiveScreenCapture {
         nodesJson: JSONArray? = null,
         screenW: Int = 0,
         screenH: Int = 0,
-        drawOverlay: Boolean = true
+        drawOverlay: Boolean = false,
+        context: Context? = null
     ): String? {
         if (!isActive()) return null
+        ensureDisplayMatchesCurrentSize(context)
         val deadline = System.currentTimeMillis() + timeoutMs.coerceIn(120L, 2000L)
         var bmpCopy: Bitmap? = null
         var pickedSeq = -1L
         synchronized(frameLock) {
             while (isActive()) {
                 val curBmp = latestBitmap
+                val ageMs = getLatestFrameAgeMs()
                 val freshEnough = if (afterSeq >= 0L) {
-                    frameSeq > afterSeq && curBmp != null
+                    frameSeq > afterSeq && curBmp != null && ageMs < 3500L
                 } else {
-                    curBmp != null && getLatestFrameAgeMs() < 900L
+                    curBmp != null && ageMs < 1200L
                 }
                 if (freshEnough && curBmp != null && !curBmp.isRecycled) {
                     bmpCopy = try { curBmp.copy(Bitmap.Config.ARGB_8888, false) } catch (_: Throwable) { null }
@@ -6843,7 +7006,8 @@ object NawaLiveScreenCapture {
                 }
                 val remaining = deadline - System.currentTimeMillis()
                 if (remaining <= 0L) {
-                    if (curBmp != null && !curBmp.isRecycled) {
+                    // NEVER accept ancient/stale frames older than 3.5s from a previous app!
+                    if (curBmp != null && !curBmp.isRecycled && ageMs < 3500L) {
                         bmpCopy = try { curBmp.copy(Bitmap.Config.ARGB_8888, false) } catch (_: Throwable) { null }
                         pickedSeq = frameSeq
                     }
@@ -6854,6 +7018,18 @@ object NawaLiveScreenCapture {
         }
         val raw = bmpCopy ?: return null
         return try {
+            if (!isFrameVisuallyValid(raw)) {
+                raw.recycle()
+                return null
+            }
+            if (screenW > 0 && screenH > 0 && raw.height > 0) {
+                val bmpRatio = raw.width.toFloat() / raw.height.toFloat()
+                val snapRatio = screenW.toFloat() / screenH.toFloat()
+                if (abs(bmpRatio - snapRatio) > 0.08f) {
+                    raw.recycle()
+                    return null
+                }
+            }
             val now = System.currentTimeMillis()
             val cached = lastEncodedB64
             if (!drawOverlay && pickedSeq == lastEncodedSeq && cached != null && (now - lastEncodeMs) < 160L) {
@@ -6868,9 +7044,8 @@ object NawaLiveScreenCapture {
             } else {
                 raw
             }
-            if (drawOverlay) {
-                saveCleanFrameForZoom(scaled)
-            }
+            // Always save clean copy for zoomed sub-pixel tap refinement
+            saveCleanFrameForZoom(scaled)
             val finalBmp = if (drawOverlay) {
                 val annotated = annotateBitmapForVision(scaled, nodesJson, screenW, screenH)
                 if (annotated !== scaled) scaled.recycle()
@@ -7003,8 +7178,16 @@ class ScreenCapturePermissionActivity : Activity() {
             requested = true
             try {
                 val mgr = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    // Android 14+: default consent dialog to ENTIRE SCREEN instead of "Share a single app"!
+                    mgr.createScreenCaptureIntent(
+                        android.media.projection.MediaProjectionConfig.createConfigForDefaultDisplay()
+                    )
+                } else {
+                    mgr.createScreenCaptureIntent()
+                }
                 @Suppress("DEPRECATION")
-                startActivityForResult(mgr.createScreenCaptureIntent(), REQ_CAPTURE)
+                startActivityForResult(captureIntent, REQ_CAPTURE)
             } catch (_: Throwable) {
                 notifyDenied()
                 finish()
@@ -7115,7 +7298,7 @@ object NawaVisualCursor {
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val b = wm.currentWindowMetrics.bounds
+                val b = wm.maximumWindowMetrics.bounds
                 Pair(b.width().coerceAtLeast(1), b.height().coerceAtLeast(1))
             } else {
                 val dm = android.util.DisplayMetrics()
