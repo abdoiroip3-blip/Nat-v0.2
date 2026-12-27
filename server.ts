@@ -4394,11 +4394,12 @@ async function createApp() {
 
         const parseLoc = (rawText: string) => {
           const parsed = safeParseGeminiJson<Record<string, unknown>>(rawText, {});
-          if (!parsed || parsed.found !== true) return { found: false as const };
+          if (!parsed || parsed.found === false) return { found: false as const };
           let xn = Number(parsed.xNorm);
           let yn = Number(parsed.yNorm);
           let boxW = 0;
           let boxH = 0;
+          let hasValidBox = false;
           const box = Array.isArray(parsed.box_2d) && parsed.box_2d.length === 4 ? parsed.box_2d.map(Number) : null;
           if (box && box.every((v) => Number.isFinite(v))) {
             let [ymin, xmin, ymax, xmax] = box;
@@ -4411,14 +4412,18 @@ async function createApp() {
               yn = (ymin + ymax) / 2;
               boxW = xmax - xmin;
               boxH = ymax - ymin;
+              hasValidBox = true;
             }
           }
+          if (parsed.found !== true && !hasValidBox) return { found: false as const };
           // Reject giant full-screen container hallucinations instead of clicking screen center
           if (boxW > 900 && boxH > 800) return { found: false as const };
           const conf = Number(parsed.confidence ?? 0.72);
           if (!Number.isFinite(xn) || !Number.isFinite(yn)) return { found: false as const };
-          if (xn > 0 && xn <= 1) xn *= 1000;
-          if (yn > 0 && yn <= 1) yn *= 1000;
+          if (xn > 0 && xn < 1 && yn > 0 && yn < 1) {
+            xn *= 1000;
+            yn *= 1000;
+          }
           if (xn < 4 || xn > 996 || yn < 4 || yn > 996 || conf < minConfidence) return { found: false as const };
           // Enable zoomed sub-pixel refinement for small OR vertically-thin buttons so taps never land above/below
           const needsZoomRefine = boxW > 0 && boxH > 0 && (boxW < 185 || boxH < 120);
@@ -4455,13 +4460,13 @@ async function createApp() {
 
         try {
           try {
-            const first = await withAttemptTimeout(runLoc(SECONDARY_MODEL), 16_000, abortCtrl.signal);
+            const first = await withAttemptTimeout(runLoc(SECONDARY_MODEL), 10_000, abortCtrl.signal);
             const p1 = parseLoc(first.text || '');
             if (p1.found) return p1;
           } catch (err) {
             if (isRequestAbortedError(err) || abortCtrl.signal.aborted) return { found: false as const };
           }
-          const second = await withAttemptTimeout(runLoc(FAST_RELIABLE_MODEL), 12_000, abortCtrl.signal);
+          const second = await withAttemptTimeout(runLoc(FAST_RELIABLE_MODEL), 8_000, abortCtrl.signal);
           return parseLoc(second.text || '');
         } catch {
           return { found: false as const };
@@ -4488,10 +4493,10 @@ async function createApp() {
               }
             }
             const wantedText = normalizeArText(String(act.text || act.note || ''));
-            const nodeTexts = [matchedNode.text, matchedNode.desc, matchedNode.hint]
+            const nodeTexts = [matchedNode.text, matchedNode.desc, matchedNode.hint, matchedNode.resourceId]
               .map((v) => normalizeArText(String(v || '')))
               .filter(Boolean);
-            // NEVER accept an unlabeled node or an elementId without an explicit matching label!
+            // NEVER accept an unlabeled node or an elementId without an explicit matching label/resourceId!
             const labelOk =
               wantedText.length > 0 &&
               nodeTexts.length > 0 &&
@@ -4547,7 +4552,7 @@ async function createApp() {
         // Stage 3: High-precision visual grounding (gemini-4-hydrogen -> box_2d)
         if (validLiveFrame && !abortCtrl.signal.aborted) {
           const visualTarget = labelHint || effectivePrompt;
-          const g = await groundTargetVisually(visualTarget, 0.45);
+          const g = await groundTargetVisually(visualTarget, 0.30);
           if (g.found && g.xNorm !== undefined && g.yNorm !== undefined) {
             delete act.x;
             delete act.y;
@@ -4559,8 +4564,10 @@ async function createApp() {
             if (g.boxH && g.boxH > 0) act.boxH = g.boxH;
             if (!act.text && g.matchedLabel) act.text = g.matchedLabel;
             if (actType === 'tap_text') act.action = 'tap';
+          } else if (hasUsableCoords(act)) {
+            // Keep main model's explicit coordinates if locator timed out / couldn't refine
+            act.groundSource = 'model_coords';
           } else {
-            // Do NOT fall back to rough unverified coordinates — refusing to guess prevents wrong taps!
             droppedUnverifiedTapActions.add(act);
           }
         } else if (!hasUsableCoords(act)) {
@@ -4597,7 +4604,7 @@ async function createApp() {
         (looksLikeTapRequest || skydiveBlockedLeavingAction) &&
         !abortCtrl.signal.aborted
       ) {
-        const g = await groundTargetVisually(effectivePrompt, 0.50);
+        const g = await groundTargetVisually(effectivePrompt, 0.35);
         if (g.found && g.xNorm !== undefined && g.yNorm !== undefined) {
           const label = g.matchedLabel || 'العنصر المطلوب';
           deviceActions.push({

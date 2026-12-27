@@ -4172,8 +4172,33 @@ class NawaOverlayService : Service() {
     }
 
     private fun executeLocalOrSend(cmd: String) {
-        // Always route Skydive commands through the isolated vision pipeline so local loose substring
-        // matching NEVER clicks the wrong button or hijacks the user into Settings/Play Store!
+        // Instant zero-risk system navigation only (NEVER hijack tap/search/settings commands with fuzzy local matching!)
+        val p = normArabic(cmd)
+        val a11y = NawaAccessibilityService.instance
+        val instantNavReply = when {
+            p == "رجوع" || p == "ارجع" || p == "ارجعي" || p == "للخلف" || p == "back" ->
+                if (a11y != null && a11y.performGlobalActionByKey(4)) "تم الرجوع للخلف." else null
+            p == "الشاشه الرئيسيه" || p == "الرئيسيه" || p == "الهوم" || p == "home" -> {
+                collapseDrawer()
+                if (a11y != null && a11y.performGlobalActionByKey(3)) "تم الانتقال للشاشة الرئيسية."
+                else { openHomeFallback(); "تم الانتقال للشاشة الرئيسية." }
+            }
+            p == "اقفل الشاشه" || p == "اقفلي الشاشه" || p == "lock screen" ->
+                if (a11y != null && a11y.lockScreenNow()) "تم قفل الشاشة." else null
+            p == "التطبيقات المفتوحه" || p == "المهام" || p == "recents" ->
+                if (a11y != null && a11y.performGlobalActionByKey(187)) "تم فتح التطبيقات الحديثة." else null
+            else -> null
+        }
+        if (instantNavReply != null) {
+            appendHistoryTurn(cmd, instantNavReply)
+            mainHandler.post {
+                userBubbleView?.text = cmd
+                userBubbleView?.visibility = View.VISIBLE
+                replyView?.text = instantNavReply
+                scrollReplyToBottom()
+            }
+            return
+        }
         sendPromptToNawa(cmd)
     }
 
@@ -4847,6 +4872,7 @@ class NawaOverlayService : Service() {
                         text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
                         json = try { JSONObject(text) } catch (_: Throwable) { JSONObject() }
                         if (code == 404 && endpointPath == "/api/skydive/step" && attempt == 0 && !cancelLoop.get()) {
+                            updateLiveStatus("⚠ أعد نشر الخادم...")
                             endpointPath = "/api/chat"
                             attempt++
                             continue
