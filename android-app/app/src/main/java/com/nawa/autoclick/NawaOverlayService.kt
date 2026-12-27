@@ -38,6 +38,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 import android.os.BatteryManager
 import android.speech.tts.TextToSpeech
@@ -71,6 +72,8 @@ class NawaOverlayService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private val cancelLoop = AtomicBoolean(false)
+    private val overlayHideDepth = AtomicInteger(0)
+    @Volatile private var overlayWasVisibleAtOuterHide = false
     @Volatile private var pendingSteerPrompt: String? = null
     @Volatile private var lastObservedPackage: String = ""
     @Volatile private var lastObservedFingerprint: String = ""
@@ -1293,36 +1296,43 @@ class NawaOverlayService : Service() {
     }
 
     private fun <T> runWithOverlayHidden(settleBeforeMs: Long = 160L, block: () -> T): T {
-        val wasVisible = if (Looper.myLooper() == Looper.getMainLooper()) {
-            rootView?.visibility == View.VISIBLE
-        } else {
-            val checkLatch = CountDownLatch(1)
-            val visRef = AtomicBoolean(false)
-            mainHandler.post {
+        val depth = overlayHideDepth.incrementAndGet()
+        if (depth == 1) {
+            val wasVisible = if (Looper.myLooper() == Looper.getMainLooper()) {
                 val vis = rootView?.visibility == View.VISIBLE
-                visRef.set(vis)
                 if (vis) {
                     rootView?.alpha = 0f
                     rootView?.visibility = View.INVISIBLE
                     rootView?.invalidate()
                 }
-                checkLatch.countDown()
+                vis
+            } else {
+                val checkLatch = CountDownLatch(1)
+                val visRef = AtomicBoolean(false)
+                mainHandler.post {
+                    val vis = rootView?.visibility == View.VISIBLE
+                    visRef.set(vis)
+                    if (vis) {
+                        rootView?.alpha = 0f
+                        rootView?.visibility = View.INVISIBLE
+                        rootView?.invalidate()
+                    }
+                    checkLatch.countDown()
+                }
+                try { checkLatch.await(350L, TimeUnit.MILLISECONDS) } catch (_: Throwable) {}
+                visRef.get()
             }
-            try { checkLatch.await(350L, TimeUnit.MILLISECONDS) } catch (_: Throwable) {}
-            visRef.get()
-        }
-        if (wasVisible && Looper.myLooper() == Looper.getMainLooper()) {
-            rootView?.alpha = 0f
-            rootView?.visibility = View.INVISIBLE
-            rootView?.invalidate()
-        }
-        if (wasVisible) {
-            try { Thread.sleep(settleBeforeMs) } catch (_: Throwable) {}
+            overlayWasVisibleAtOuterHide = wasVisible
+            if (wasVisible) {
+                try { Thread.sleep(settleBeforeMs) } catch (_: Throwable) {}
+            }
         }
         return try {
             block()
         } finally {
-            if (wasVisible) {
+            val remaining = overlayHideDepth.decrementAndGet().coerceAtLeast(0)
+            if (remaining == 0 && overlayWasVisibleAtOuterHide) {
+                overlayWasVisibleAtOuterHide = false
                 mainHandler.post {
                     rootView?.alpha = 1f
                     rootView?.visibility = View.VISIBLE
@@ -1412,10 +1422,7 @@ class NawaOverlayService : Service() {
             var autoCollapsedForRun = false
             try {
                 val baseUrl = BridgeConfig.getServerUrl(this).trimEnd('/')
-                val memoryArr = try { JSONArray(BridgeConfig.getSkydiveMemoryJson(this)) } catch (_: Throwable) { JSONArray() }
-                val historyArr = try { JSONArray(BridgeConfig.getSkydiveHistoryJson(this)) } catch (_: Throwable) { JSONArray() }
                 val installedAppsArr = collectInstalledAppsJson()
-                val liveCtx = buildLiveContextString()
 
                 for (step in 1..maxSteps) {
                     if (cancelLoop.get()) {
@@ -1463,27 +1470,11 @@ class NawaOverlayService : Service() {
                     val beforeFingerprint = computeScreenFingerprint(screenSnap)
                     val currentPkg = screenSnap?.optString("appPackage", "").orEmpty()
                     val nodeCount = screenSnap?.optJSONArray("nodes")?.length() ?: 0
-                    val appSwitched = currentPkg.isNotEmpty() && lastObservedPackage.isNotEmpty() && currentPkg != lastObservedPackage
-                    val pageChanged = beforeFingerprint.isNotEmpty() && lastObservedFingerprint.isNotEmpty() && beforeFingerprint != lastObservedFingerprint
                     if (currentPkg.isNotEmpty()) {
                         lastObservedPackage = currentPkg
                     }
                     if (beforeFingerprint.isNotEmpty()) {
                         lastObservedFingerprint = beforeFingerprint
-                    }
-                    // Clear stale history whenever app OR page changes (prevents seeing old tabs/screens!)
-                    val cleanHistoryForStep = JSONArray()
-                    if (!appSwitched && !pageChanged && historyArr.length() > 0) {
-                        val hStart = (historyArr.length() - 2).coerceAtLeast(0)
-                        for (hi in hStart until historyArr.length()) {
-                            val hItem = historyArr.optJSONObject(hi) ?: continue
-                            val hRole = hItem.optString("role", "")
-                            val hText = hItem.optString("text", "")
-                            if (hRole == "model" && (hText.contains("لم أتمكن") || hText.contains("لم اتمكن") || hText.contains("ما قدرت") || hText.contains("لا يوجد") || hText.contains("YouTube") && !currentPkg.contains("youtube"))) {
-                                continue
-                            }
-                            cleanHistoryForStep.put(hItem)
-                        }
                     }
                     lastCapturedScreenSnap = screenSnap
                     val wantsShot = (a11y != null || canCaptureLive) && (step >= 2 || needsScreenshotForPrompt(activePrompt, nodeCount, currentPkg))
@@ -1493,22 +1484,12 @@ class NawaOverlayService : Service() {
                         updateLiveStatus("⚠ تعذّر التقاط الشاشة ($reason)")
                     }
 
-                    val conn = (URL("${baseUrl}/api/chat").openConnection() as HttpURLConnection).apply {
-                        requestMethod = "POST"
-                        doOutput = true
-                        connectTimeout = 15000
-                        readTimeout = 50000
-                        setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                    }
                     val prevArr = JSONArray()
                     for (entry in executedLog) prevArr.put(entry)
 
+                    // Pure isolated Skydive payload (ZERO chat history, ZERO memory vault, ZERO chat mode!)
                     val payload = JSONObject().apply {
                         put("message", activePrompt)
-                        put("history", cleanHistoryForStep)
-                        put("memoryEntries", memoryArr)
-                        put("liveContext", liveCtx)
-                        put("mode", "chat")
                         put("skydiveOverlay", true)
                         put("skydiveStep", step)
                         put("skydiveMaxSteps", maxSteps)
@@ -1517,7 +1498,6 @@ class NawaOverlayService : Service() {
                             put("skydiveSteerNote", activeSteerNote)
                         }
                         put("hasAccessibility", a11y != null)
-                        // Nawa types autonomously on ANY user keyboard via Accessibility/Paste/IME Enter
                         put("hasKeyboard", true)
                         put("visionAlwaysOn", true)
                         put("installedApps", installedAppsArr)
@@ -1552,16 +1532,15 @@ class NawaOverlayService : Service() {
                     var text = ""
                     var json = JSONObject()
                     var attempt = 0
+                    var endpointPath = "/api/skydive/step"
                     val payloadStr = payload.toString()
                     while (attempt < 2) {
-                        val reqConn = if (attempt == 0) conn else {
-                            (URL("${baseUrl}/api/chat").openConnection() as HttpURLConnection).apply {
-                                requestMethod = "POST"
-                                doOutput = true
-                                connectTimeout = 15000
-                                readTimeout = 50000
-                                setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                            }
+                        val reqConn = (URL("${baseUrl}${endpointPath}").openConnection() as HttpURLConnection).apply {
+                            requestMethod = "POST"
+                            doOutput = true
+                            connectTimeout = 15000
+                            readTimeout = 50000
+                            setRequestProperty("Content-Type", "application/json; charset=utf-8")
                         }
                         OutputStreamWriter(reqConn.outputStream, Charsets.UTF_8).use { writer ->
                             writer.write(payloadStr)
@@ -1570,6 +1549,11 @@ class NawaOverlayService : Service() {
                         val stream = if (code in 200..299) reqConn.inputStream else reqConn.errorStream
                         text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
                         json = try { JSONObject(text) } catch (_: Throwable) { JSONObject() }
+                        if (code == 404 && endpointPath == "/api/skydive/step" && attempt == 0 && !cancelLoop.get()) {
+                            endpointPath = "/api/chat"
+                            attempt++
+                            continue
+                        }
                         if ((code == 429 || code == 503) && attempt == 0 && !cancelLoop.get()) {
                             updateLiveStatus("↻ أعيد المحاولة...")
                             mainHandler.post { replyView?.text = "الخادم مزدحم لحظياً — أعيد المحاولة تلقائياً..." }
@@ -1723,22 +1707,6 @@ class NawaOverlayService : Service() {
                             }
                         }
                     }
-                    if (stepExecutedCount == 0 && !isTapOrInAppIntent && !cancelLoop.get() && userExplicitlyAskedToLeaveCurrentApp(activePrompt)) {
-                        val launches = json.optJSONArray("externalAppLaunches")
-                            ?: json.optJSONObject("toolOutputs")?.optJSONArray("externalAppLaunches")
-                        if (launches != null && launches.length() > 0) {
-                            for (i in 0 until launches.length()) {
-                                if (cancelLoop.get()) break
-                                val item = launches.optJSONObject(i) ?: continue
-                                if (executeExternalLaunchItem(item, activePrompt)) {
-                                    stepExecutedCount += 1
-                                    anyActionExecutedOverall = true
-                                    stepChangedApp = true
-                                    executedLog.add("step $step: launch_external(${item.optString("appLabel", item.optString("appId", ""))}) -> ok")
-                                }
-                            }
-                        }
-                    }
 
                     // Local safety fallback ONLY on step 1 for clear app/system/search commands (never leave app for button/tap commands!)
                     val np = normArabic(activePrompt)
@@ -1879,20 +1847,17 @@ class NawaOverlayService : Service() {
     }
 
     private fun appendHistoryTurn(userText: String, modelText: String) {
+        // Skydive runs 100% independently from Chat Nawa — do NOT push overlay commands into chat outbox!
         try {
-            val now = System.currentTimeMillis()
             val prev = try { JSONArray(BridgeConfig.getSkydiveHistoryJson(this)) } catch (_: Throwable) { JSONArray() }
-            prev.put(JSONObject().put("role", "user").put("text", userText.take(600)))
-            prev.put(JSONObject().put("role", "model").put("text", modelText.take(600)))
+            prev.put(JSONObject().put("role", "user").put("text", userText.take(300)))
+            prev.put(JSONObject().put("role", "model").put("text", modelText.take(300)))
             val trimmed = JSONArray()
-            val start = (prev.length() - 10).coerceAtLeast(0)
+            val start = (prev.length() - 6).coerceAtLeast(0)
             for (i in start until prev.length()) {
                 trimmed.put(prev.get(i))
             }
             BridgeConfig.setSkydiveHistoryJson(this, trimmed.toString())
-            // Queue BOTH messages into outbox so Nawa's real conversation in the app receives them!
-            BridgeConfig.appendSkydiveOutboxMessage(this, "sky_u_$now", "user", userText, now)
-            BridgeConfig.appendSkydiveOutboxMessage(this, "sky_m_${now + 1}", "model", modelText, now + 1)
         } catch (_: Throwable) {}
     }
 
@@ -2239,7 +2204,9 @@ class NawaOverlayService : Service() {
                             y = elHit.second
                         }
                         val holdDur = act.optLong("durationMs", 780L).coerceIn(600L, 3500L)
-                        if (x >= 0f && y >= 0f && act.optBoolean("needsZoomRefine", false) && act.optInt("elementId", -1) <= 0) {
+                        val groundSrc = act.optString("groundSource", "")
+                        val isExactNode = groundSrc == "element_id" || groundSrc == "node_exact" || act.optInt("elementId", -1) > 0
+                        if (x >= 0f && y >= 0f && !isExactNode && act.optBoolean("needsZoomRefine", false)) {
                             NawaVisualCursor.showStatus(this, "🎯 أدقّق التصويب...", 1600L)
                             val refined = refineTapWithZoomCrop(act, userPrompt, rw, rh, x, y)
                             if (refined != null) {

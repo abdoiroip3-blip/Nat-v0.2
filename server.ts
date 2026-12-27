@@ -3951,7 +3951,732 @@ async function createApp() {
     res.json({ ok: true, context: latestOutsideContext });
   });
 
+  const handleIsolatedSkydiveRequest = async (req: Request, res: Response): Promise<void> => {
+    const abortCtrl = new AbortController();
+    const onClose = () => {
+      if (!res.writableFinished) {
+        abortCtrl.abort('client_closed');
+      }
+    };
+    res.on('close', onClose);
+
+    const normalizeArText = (value: string): string =>
+      value
+        .toLowerCase()
+        .replace(/[أإآ]/g, 'ا')
+        .replace(/ة/g, 'ه')
+        .replace(/ى/g, 'ي')
+        .replace(/[\u064B-\u0652]/g, '')
+        .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+
+    const sanitizeSkydiveReply = (raw: string, hasActions: boolean): string => {
+      const cleaned = String(raw || '')
+        .replace(/\[\[SKYDIVE_CONTINUE\]\]/gi, '')
+        .replace(/\[\[SPLIT_MSG\]\]/gi, ' ')
+        .replace(/```[\s\S]*?```/g, '')
+        .replace(/`[^`]*`/g, '')
+        .replace(/https?:\/\/\S+/gi, '')
+        .replace(/\{[\s\S]{24,}\}/g, '')
+        .replace(/[*#_~>]+/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!cleaned) {
+        return hasActions ? 'نفّذت المطلوب على الشاشة.' : 'قولي لي وش أضغط أو أفتح على الشاشة.';
+      }
+      return cleaned.slice(0, 140);
+    };
+
+    try {
+      const aiClient = getGeminiClient();
+      const {
+        message = '',
+        liveFrame = null,
+        skydiveStep = 1,
+        skydiveMaxSteps = 1,
+        skydivePreviousActions = [],
+        skydiveSteerNote = '',
+        installedApps = [],
+        hasAccessibility = false,
+        screenSnapshot = null,
+      } = (req.body || {}) as {
+        message?: string;
+        liveFrame?: { data?: string; mimeType?: string; sourceLabel?: string } | null;
+        skydiveStep?: number;
+        skydiveMaxSteps?: number;
+        skydivePreviousActions?: string[];
+        skydiveSteerNote?: string;
+        installedApps?: Array<{ label?: string; packageName?: string }>;
+        hasAccessibility?: boolean;
+        screenSnapshot?: {
+          appPackage?: string;
+          appLabel?: string;
+          screenWidth?: number;
+          screenHeight?: number;
+          screenshotStatus?: string;
+          frameMode?: string;
+          nodes?: Array<{
+            text?: string;
+            desc?: string;
+            resourceId?: string;
+            className?: string;
+            clickable?: boolean;
+            longClickable?: boolean;
+            editable?: boolean;
+            scrollable?: boolean;
+            focused?: boolean;
+            order?: number;
+            role?: string;
+            hint?: string;
+            centerX?: number;
+            centerY?: number;
+            xNorm?: number;
+            yNorm?: number;
+            bounds?: string;
+          }>;
+        } | null;
+      };
+
+      const effectivePrompt = typeof message === 'string' ? message.trim() : '';
+      if (!effectivePrompt) {
+        res.status(400).json({ error: 'الأمر مطلوب لوضع سكاي دايف.' });
+        return;
+      }
+
+      const validLiveFrame =
+        liveFrame &&
+        typeof liveFrame.data === 'string' &&
+        liveFrame.data.length > 20
+          ? {
+              data: liveFrame.data,
+              mimeType:
+                typeof liveFrame.mimeType === 'string' && liveFrame.mimeType.startsWith('image/')
+                  ? liveFrame.mimeType
+                  : 'image/jpeg',
+              sourceLabel:
+                typeof liveFrame.sourceLabel === 'string' && liveFrame.sourceLabel.trim()
+                  ? liveFrame.sourceLabel.trim()
+                  : 'شاشة الهاتف المباشرة',
+            }
+          : null;
+
+      const normalizedPrompt = normalizeArText(effectivePrompt);
+      const exactSingleIntent = detectSingleSkydiveIntent(effectivePrompt);
+      const isGoalSingleStep = isSingleStepAndroidGoal(effectivePrompt) || exactSingleIntent !== null;
+      const numericSkydiveStep = Math.max(1, Math.floor(Number(skydiveStep) || 1));
+      const numericSkydiveMax = Math.max(1, Math.floor(Number(skydiveMaxSteps) || 1));
+      const prevActionLogStrings = Array.isArray(skydivePreviousActions)
+        ? skydivePreviousActions.filter((entry): entry is string => typeof entry === 'string')
+        : [];
+      const hasPendingSearchSubmit = prevActionLogStrings.some((s) => s.includes('BUT search/enter'));
+
+      const prevFailureEntries = prevActionLogStrings.filter((entry) =>
+        /(?:->\s*failed|text node not found|NOT ON CURRENT VISIBLE SCREEN)/i.test(entry)
+      );
+      const lastTwoPrevEntries = prevActionLogStrings.slice(-2);
+      const stoppedDueToRepeatedFailures =
+        prevFailureEntries.length >= 2 &&
+        lastTwoPrevEntries.length >= 2 &&
+        lastTwoPrevEntries.every((entry) =>
+          /(?:->\s*failed|text node not found|NOT ON CURRENT VISIBLE SCREEN)/i.test(entry)
+        );
+      if (stoppedDueToRepeatedFailures) {
+        const stopMsg = buildStopReasonSummaryAr('consecutive_failures');
+        res.json({ reply: stopMsg, replies: [stopMsg], skydiveDone: true, ...(exactSingleIntent ? { exactSingleIntent } : {}) });
+        return;
+      }
+
+      const prevAlreadyFulfilledSingleIntent =
+        exactSingleIntent !== null &&
+        prevActionLogStrings.some((s) => {
+          if (!s.includes('-> ok') || s.includes('BUT search/enter')) return false;
+          const m = s.match(/step\s+\d+:\s*([a-z_]+)\(/i);
+          return m ? doesActionFulfillSingleIntent(exactSingleIntent, m[1]) : false;
+        });
+      if (prevAlreadyFulfilledSingleIntent && !hasPendingSearchSubmit) {
+        const doneMsg = buildStopReasonSummaryAr('single_shot_completed');
+        res.json({ reply: doneMsg, replies: [doneMsg], skydiveDone: true, ...(exactSingleIntent ? { exactSingleIntent } : {}) });
+        return;
+      }
+
+      // Ironclad stay-on-screen firewall for Skydive
+      const skydiveExplicitlyLeavesApp =
+        /(?:افتحي|افتح|شغلي|شغل|ادخلي|ادخل|وديني|روح|روحي|انتقلي|انتقل|طلعي|طلع|وريني|ثبتي|ثبت|حملي|حمل|نزلي|نزل|حدثي|حدث|الغاء تثبيت|احذفي|احذف|الاعدادات|اعدادات|الضبط|درج التطبيقات|قائمه التطبيقات|الشاشه الرئيسيه|الرئيسيه|المتصفح|متصفح|كروم|فايرفوكس|الويب|رابط|موقع (?!هذا|هذه)|https?:\/\/|\b(?:open|launch|switch|install|uninstall|settings|browser|chrome|firefox|home screen)\b)/i.test(
+          normalizedPrompt
+        ) &&
+        !/(?:افتحي?|افتح|شغلي?|شغل)\s+(?:ال)?(?:ملف|فيديو|مقطع|صوره|قائمه|خيار|زر|تبويب|اعداد|رابط هذا|التعليقات|الوصف|اول|ثاني|ثالث)/i.test(
+          normalizedPrompt
+        ) &&
+        !/(?:في (?:ال)?شاشه الحاليه|هنا|علي الشاشه)/i.test(normalizedPrompt);
+      const skydiveHasLaunchVerb =
+        /(?:افتح|شغل|ادخل|وديني|روح|طلع|وريني|ثبت|حمل|نزل|حدث|الغي تثبيت|open|launch|switch)/i.test(
+          normalizedPrompt
+        );
+      const skydiveMentionsInstalledApp =
+        skydiveHasLaunchVerb &&
+        Array.isArray(installedApps) &&
+        installedApps.some((a) => {
+          if (!a) return false;
+          const lbl = normalizeArText(String(a.label || ''));
+          return lbl.length >= 2 && normalizedPrompt.includes(lbl);
+        });
+      const skydiveMentionsSpecificApp =
+        skydiveMentionsInstalledApp ||
+        (/(?:يوتيوب|youtube|واتساب|واتس|whatsapp|تيك توك|tiktok|انستقرام|انستا|instagram|تيليجرام|تليجرام|تلجرام|telegram|تويتر|twitter|فيسبوك|فيس|facebook|سناب|snapchat|ديسكورد|discord|متجر بلاي|بلاي ستور|بلاي سطور|play store|ببجي|pubg|روبلوكس|roblox|ماين كرافت|minecraft|فري فاير|كاب كات|capcut|جيت هب|github|كاميرا|معرض|استوديو|صور|ملفات|حاسبه|ساعه|منبه|هاتف|اتصال|رسائل|ملاحظات|خرائط|تقويم|طقس|جيميل|بريد|سبوتيفاي|نتفليكس|اعدادات|ضبط|كروم|متصفح)/i.test(
+          normalizedPrompt
+        ) &&
+          skydiveHasLaunchVerb);
+      const skydiveStayOnScreenOnly = !skydiveExplicitlyLeavesApp && !skydiveMentionsSpecificApp;
+
+      const snapNodesList = Array.isArray(screenSnapshot?.nodes) ? screenSnapshot.nodes : [];
+      const snapSw = Math.max(1, Number(screenSnapshot?.screenWidth || 0));
+      const snapSh = Math.max(1, Number(screenSnapshot?.screenHeight || 0));
+      const nodesTextBlock =
+        snapNodesList.length > 0
+          ? snapNodesList
+              .slice(0, 75)
+              .map((n, idx) => {
+                const ord = typeof n.order === 'number' ? n.order : idx + 1;
+                const xn = typeof n.xNorm === 'number' ? n.xNorm : snapSw > 1 ? Math.round((Number(n.centerX || 0) / snapSw) * 1000) : 0;
+                const yn = typeof n.yNorm === 'number' ? n.yNorm : snapSh > 1 ? Math.round((Number(n.centerY || 0) / snapSh) * 1000) : 0;
+                const flags = [n.editable ? 'editable' : '', n.clickable ? 'clickable' : '', n.longClickable ? 'long' : '', n.focused ? 'focused' : '', n.role || ''].filter(Boolean).join(',');
+                const lbl = [n.text, n.desc, n.hint ? `hint:${n.hint}` : '', n.resourceId].filter(Boolean).join(' | ').slice(0, 70);
+                return `  #${ord} (${xn},${yn}) [${flags || 'view'}] ${lbl || String(n.className || 'عنصر')}`;
+              })
+              .join('\n')
+          : '  (لا توجد عناصر إمكانية وصول واضحة — اعتمدي على البكسلات المرئية في الصورة مباشرة!)';
+
+      const appsSample =
+        !skydiveStayOnScreenOnly && Array.isArray(installedApps) && installedApps.length > 0
+          ? installedApps
+              .slice(0, 80)
+              .map((a) => `${String(a?.label || '').trim()}=${String(a?.packageName || '').trim()}`)
+              .filter((s) => !s.startsWith('='))
+              .join(' | ')
+          : '';
+
+      const smartStopRulesBlock = buildSkydiveSmartSystemRules(true);
+      const skydiveSystemInstruction = [
+        'أنتِ وكيلة تحكم مباشر في شاشة أندرويد فقط (وضع سكاي دايف المستقل تماماً عن المحادثة).',
+        'هويتك ومهمتك الوحيدة: قراءة الشاشة الحالية، وتنفيذ الأمر المطلوب على هاتف أندرويد عبر أداة android_autoclick بدقة بكسلية، ثم الرد بجملة عربية قصيرة واحدة فقط (أقل من 120 حرفاً).',
+        'قوانين عزل صارمة جداً (لا استثناءات):',
+        '- أنتِ لستِ شات البرمجة أو المساعد النصي! يُمنع منعاً باتاً كتابة أي سكربت أو كود أو HTML أو CSS أو JSON أو markdown أو معاينة أو محرر أوامر أو Overlord HUD أو اقتراحات جانبية أو روابط.',
+        '- إذا طلب المستخدم الضغط على "زر" أو "أيقونة" أو "عنصر" أو قال "أبغا زر..." أثناء وجوده على الشاشة، المقصود الضغط على الزر الموجود فعلاً على الشاشة — لا تصمّمي زراً أبداً!',
+        '- نفّذي ما طلبه المستخدم بالضبط وحده فقط! إذا طلب الضغط على زر معين، اضغطي عليه مباشرة ولا تضغطي أي شيء آخر قبله أو بعده.',
+        'قوانين التصويب الدقيق (حاسمة لمنع الضغط فوق أو تحت الزر):',
+        '- الصورة تحتوي مسطرة 0..1000 على الأعلى (X) واليسار واليمين (Y) مع خطوط إرشادية خفيفة كل 100 — استخدمي المسطرة اليمنى واليسرى معاً للتحقق من Y بالضبط!',
+        '- إذا كان العنصر المطلوب له رقم #N واضح ومطابق تماماً في قائمة screenSnapshot.nodes، مرّري elementId: N (هذا يضغط منتصف الزر بالبكسل الحقيقي مباشرةً!).',
+        '- إذا لم يكن له #N مطابق (مثل WebView أو أيقونة أو لعبة أو فيديو)، مرّري action: "tap" مع xNorm و yNorm (0..1000) في المركز البصري الحقيقي للزر/الأيقونة نفسه (وليس فوقه أو تحته أو على الهامش الفارغ!) مع text يصف العنصر بدقة.',
+        '- للبحث داخل التطبيق المفتوح: إذا ظهر مربع كتابة أو أيقونة عدسة، استخدمي action: "search" بنص البحث أو اضغطي أولاً على أيقونة العدسة.',
+        '- عند وجود أكثر من خطوة صريحة (مثل "افتح يوتيوب ثم ابحث...") نفّذي الخطوة الحالية فقط وأضيفي [[SKYDIVE_CONTINUE]] فقط إذا بقيت خطوة أخرى لم تُنفَّذ بعد.',
+        smartStopRulesBlock,
+      ].join('\n');
+
+      const toolsDecl = skydiveStayOnScreenOnly ? nawaSkydiveInAppTools : nawaSkydiveTools;
+      const steerBlock = typeof skydiveSteerNote === 'string' && skydiveSteerNote.trim()
+        ? `\n[توجيه فوري جديد من المستخدم]: ${skydiveSteerNote.trim().slice(0, 260)}`
+        : '';
+      const prevLogBlock = prevActionLogStrings.length > 0
+        ? `\n[الخطوات التي نُفذت في نفس الأمر حتى الآن]:\n${prevActionLogStrings.slice(-6).map((s) => `- ${s}`).join('\n')}`
+        : '';
+      const screenSummaryText = [
+        `أمر المستخدم الحالي: "${effectivePrompt}"`,
+        `الخطوة الحالية: ${numericSkydiveStep} من ${numericSkydiveMax}`,
+        `التطبيق المفتوح الآن: ${String(screenSnapshot?.appLabel || screenSnapshot?.appPackage || 'الشاشة الحالية')} (${String(screenSnapshot?.appPackage || 'unknown')})`,
+        `حالة إمكانية الوصول: ${hasAccessibility ? 'مفعّلة' : 'غير مفعّلة'} | مصدر الصورة: ${String(screenSnapshot?.frameMode || 'unknown')}`,
+        `عناصر الشاشة الحالية:\n${nodesTextBlock}`,
+        appsSample ? `تطبيقات مثبتة متاحة عند طلب الفتح الصريح:\n${appsSample}` : '',
+        prevLogBlock,
+        steerBlock,
+        skydiveStayOnScreenOnly
+          ? 'ملاحظة: ابقي داخل الشاشة الحالية فقط — ممنوع فتح المتصفح أو أي تطبيق آخر.'
+          : 'ملاحظة: مسموح فتح التطبيق المطلوب صراحةً فقط.',
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+
+      const userParts: Array<Record<string, unknown>> = [];
+      if (validLiveFrame) {
+        userParts.push({
+          inlineData: {
+            data: validLiveFrame.data,
+            mimeType: validLiveFrame.mimeType,
+          },
+        });
+      }
+      userParts.push({ text: screenSummaryText });
+
+      const mainResp = await generateWithRetry(
+        (model) =>
+          aiClient.models.generateContent({
+            model,
+            contents: [{ role: 'user', parts: userParts as any }],
+            config: {
+              systemInstruction: skydiveSystemInstruction,
+              tools: [{ functionDeclarations: toolsDecl }],
+              ...(validLiveFrame ? { mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH } : {}),
+              temperature: 0.05,
+            },
+          }),
+        { hasRichMedia: Boolean(validLiveFrame), signal: abortCtrl.signal }
+      );
+
+      let info = extractGeminiResponseInfo(mainResp);
+      let rawCalls = (mainResp.functionCalls || []).filter((c) => c?.name === 'android_autoclick');
+
+      // Pure action force-call if Gemini answered only in prose for an obvious screen command
+      const looksActionable = /(?:افتح|شغل|وديني|روح|ادخل|قائمة|درج|متصفح|اعدادات|ضبط|رجوع|ارجع|انزل|اطلع|اضغط|دوس|انقر|اكبس|كليك|اختار|فعل|بدل|حول|داكن|فاتح|مطول|اكتب|ابحث|دور|فتش|اسحب|مرر|تحت|فوق|يمين|يسار|اقفل|شورت|ريلز|فيديو|مقطع|زر|اول|ثاني|ثالث|موافق|حفظ|نسخ|مسح|open|launch|tap|click|press|scroll|swipe|search|type|back|home)/i.test(
+        normalizedPrompt
+      );
+      if (rawCalls.length === 0 && looksActionable && !abortCtrl.signal.aborted) {
+        try {
+          const forcedResp = await generateWithRetry(
+            (model) =>
+              aiClient.models.generateContent({
+                model,
+                contents: [
+                  {
+                    role: 'user',
+                    parts: [
+                      ...(validLiveFrame
+                        ? [{ inlineData: { data: validLiveFrame.data, mimeType: validLiveFrame.mimeType } }]
+                        : []),
+                      {
+                        text: `${screenSummaryText}\n\nنفّذي الأمر الآن باستدعاء أداة android_autoclick مباشرةً (عنصر واحد فقط للطلب البسيط).`,
+                      },
+                    ] as any,
+                  },
+                ],
+                config: {
+                  systemInstruction: skydiveSystemInstruction,
+                  tools: [{ functionDeclarations: toolsDecl }],
+                  toolConfig: {
+                    functionCallingConfig: {
+                      mode: FunctionCallingConfigMode.ANY,
+                      allowedFunctionNames: ['android_autoclick'],
+                    },
+                  },
+                  ...(validLiveFrame ? { mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH } : {}),
+                  temperature: 0.0,
+                },
+              }),
+            { hasRichMedia: Boolean(validLiveFrame), signal: abortCtrl.signal, maxAttempts: 1 }
+          );
+          const forcedCalls = (forcedResp.functionCalls || []).filter((c) => c?.name === 'android_autoclick');
+          if (forcedCalls.length > 0) {
+            rawCalls = forcedCalls;
+            const forcedInfo = extractGeminiResponseInfo(forcedResp);
+            if (forcedInfo.text) info = forcedInfo;
+          }
+        } catch {
+          // Proceed safely to visual locator fallback below
+        }
+      }
+
+      const SKYDIVE_APP_LEAVING_ACTIONS = new Set([
+        'open_browser',
+        'open_url',
+        'launch',
+        'launch_app',
+        'open_app_drawer',
+        'open_settings',
+        'quick_settings',
+        'lock_screen',
+        'uninstall',
+        'app_info',
+      ]);
+      const deviceActions: Array<Record<string, unknown>> = [];
+      let skydiveBlockedLeavingAction = false;
+      for (const call of rawCalls) {
+        const acArgs = ((call.args || {}) as Record<string, unknown>);
+        const actionName = typeof acArgs.action === 'string' ? acArgs.action.trim() : '';
+        if (!actionName || actionName.toLowerCase() === 'status') continue;
+        if (skydiveStayOnScreenOnly && SKYDIVE_APP_LEAVING_ACTIONS.has(actionName.toLowerCase())) {
+          skydiveBlockedLeavingAction = true;
+          continue;
+        }
+        deviceActions.push({ ...acArgs, action: actionName });
+      }
+
+      const wantsSkydiveContinue = /\[\[SKYDIVE_CONTINUE\]\]/i.test(info.text || '');
+      let finalReply = sanitizeSkydiveReply(info.text || '', deviceActions.length > 0);
+
+      // Deterministic search / scroll fallbacks
+      if (deviceActions.length === 0 && !abortCtrl.signal.aborted) {
+        const isExplicitTapToo = /(?:اضغط|دوس|انقر|اكبس|كليك|tap|click)/i.test(normalizedPrompt);
+        const searchMatch = normalizedPrompt.match(
+          /(?:ابحثي|ابحث|دوري|دورلي|دور|فتشي|فتش|\bsearch\b)(?:\s+(?:لي|لنا))?(?:\s+(?:في|على|علي|ب|in)\s+(?:اليوتيوب|يوتيوب|youtube|بلاي سطور|بلاي ستور|متجر بلاي|المتجر|جوجل|قوقل|google|المتصفح|متصفح|كروم|chrome|الويب|التطبيق))?(?:\s+(?:عن|على|علي|for))?\s+(.+)$/i
+        );
+        if (searchMatch && searchMatch[1] && !isExplicitTapToo) {
+          const extractedQuery = searchMatch[1]
+            .replace(/\s+(?:في|على|علي|ب)\s*(?:اليوتيوب|يوتيوب|youtube|بلاي سطور|بلاي ستور|متجر بلاي|المتجر|جوجل|قوقل|google|المتصفح|متصفح|كروم|chrome|الويب|التطبيق)\s*$/i, '')
+            .replace(/^(?:عن|على|علي|for)\s+/i, '')
+            .trim();
+          if (extractedQuery.length >= 1 && extractedQuery.length <= 120) {
+            deviceActions.push({ action: 'search', text: extractedQuery });
+            finalReply = `أبحث الآن عن «${extractedQuery}».`;
+          }
+        }
+        if (deviceActions.length === 0 && !isExplicitTapToo) {
+          if (/(?:(?:انزل|انزلي|اسحب|اسحبي|مرر|مرري)\s*(?:لي\s*)?(?:للاسفل|الاسفل|اسفل|لتحت|تحت)|scroll down)/i.test(normalizedPrompt)) {
+            deviceActions.push({ action: 'scroll_down' });
+            finalReply = 'أمرر للأسفل الآن.';
+          } else if (/(?:(?:اطلع|اطلعي|اسحب|اسحبي|مرر|مرري)\s*(?:لي\s*)?(?:للاعلى|الاعلى|اعلى|لفوق|فوق)|scroll up)/i.test(normalizedPrompt)) {
+            deviceActions.push({ action: 'scroll_up' });
+            finalReply = 'أمرر للأعلى الآن.';
+          } else if (/(?:(?:اسحب|اسحبي|مرر|مرري|روح|روحي)\s*(?:لي\s*)?(?:لليمين|اليمين|يمين)|scroll right)/i.test(normalizedPrompt)) {
+            deviceActions.push({ action: 'scroll_right' });
+            finalReply = 'أمرر لليمين الآن.';
+          } else if (/(?:(?:اسحب|اسحبي|مرر|مرري|روح|روحي)\s*(?:لي\s*)?(?:لليسار|اليسار|يسار)|scroll left)/i.test(normalizedPrompt)) {
+            deviceActions.push({ action: 'scroll_left' });
+            finalReply = 'أمرر لليسار الآن.';
+          }
+        }
+      }
+
+      // 3-Stage High-Precision Grounding (fixes tapping above/below target!)
+      // Stage 1: Exact elementId (#N) -> pixel-exact Android node bounds center
+      // Stage 2: Exact unambiguous label match in screenSnapshot.nodes -> pixel-exact Android node bounds center
+      // Stage 3: Visual locator on MEDIA_RESOLUTION_HIGH tight box_2d around ONLY the visible glyph/icon + zoom refine flag!
+      const isTapLike = (a: string) => ['tap', 'tap_text', 'double_tap', 'long_press'].includes(a.toLowerCase());
+      const hasUsableCoords = (act: Record<string, unknown>) => {
+        const xn = Number(act.xNorm);
+        const yn = Number(act.yNorm);
+        const x = Number(act.x);
+        const y = Number(act.y);
+        return (
+          (Number.isFinite(xn) && Number.isFinite(yn) && xn > 0 && yn > 0) ||
+          (Number.isFinite(x) && Number.isFinite(y) && x > 0 && y > 0)
+        );
+      };
+
+      const findExactNodeMatch = (labelRaw: string) => {
+        const q = normalizeArText(labelRaw);
+        if (!q || q.length < 1 || snapNodesList.length === 0) return null;
+        const maxArea = snapSw > 1 && snapSh > 1 ? snapSw * snapSh * 0.35 : Number.MAX_SAFE_INTEGER;
+        const boxRx = /\[(\d+),(\d+)\]\[(\d+),(\d+)\]/;
+        const exactHits = snapNodesList.filter((n) => {
+          const texts = [n.text, n.desc, n.hint]
+            .map((v) => normalizeArText(String(v || '')))
+            .filter(Boolean);
+          if (!texts.includes(q)) return false;
+          if (typeof n.bounds === 'string') {
+            const m = n.bounds.match(boxRx);
+            if (m) {
+              const area = (Number(m[3]) - Number(m[1])) * (Number(m[4]) - Number(m[2]));
+              if (area > maxArea) return false;
+            }
+          }
+          return true;
+        });
+        if (exactHits.length !== 1) return null;
+        return exactHits[0];
+      };
+
+      const groundTargetVisually = async (targetDesc: string, minConfidence = 0.25) => {
+        if (!validLiveFrame || abortCtrl.signal.aborted) return { found: false as const };
+        const locatorPrompt = [
+          'You are a precision Android UI tap locator.',
+          'Coordinates use 0..1000 across the FULL screenshot (x=0 left, x=1000 right, y=0 top, y=1000 bottom).',
+          'The image has teal 0..1000 ruler ticks on TOP (X), LEFT (Y), AND RIGHT (Y) edges with faint horizontal/vertical hairlines every 100. Cross-check the element Y position against BOTH the LEFT and RIGHT Y rulers so you NEVER hit above or below the target!',
+          'Ignore any #N helper badges and faint hairlines when measuring the actual button/icon.',
+          `App: ${String(screenSnapshot?.appLabel || screenSnapshot?.appPackage || 'screen')}`,
+          `User command: "${effectivePrompt.slice(0, 260)}"`,
+          `Target to tap: "${targetDesc.slice(0, 200)}"`,
+          'Rules:',
+          '1. Wrap box_2d: [ymin, xmin, ymax, xmax] tightly around ONLY the visible clickable button, icon glyph, toggle, search bar, or text label itself — DO NOT include empty padding, row margins, channel avatars, or sibling labels above/below it!',
+          '2. Compute xNorm=(xmin+xmax)/2 and yNorm=(ymin+ymax)/2 at the exact visual center of that button/icon.',
+          '3. For search requests, target the search input or magnifying-glass icon.',
+          '4. For videos/shorts/reels, target the dead center of the thumbnail card (skip ads).',
+          '5. Return ONLY strict JSON: {"found":boolean,"box_2d":[ymin,xmin,ymax,xmax],"xNorm":number,"yNorm":number,"confidence":number,"matchedLabel":string}',
+        ].join('\n');
+
+        const parseLoc = (rawText: string) => {
+          const parsed = safeParseGeminiJson<Record<string, unknown>>(rawText, {});
+          if (!parsed || parsed.found !== true) return { found: false as const };
+          let xn = Number(parsed.xNorm);
+          let yn = Number(parsed.yNorm);
+          let boxW = 0;
+          let boxH = 0;
+          const box = Array.isArray(parsed.box_2d) && parsed.box_2d.length === 4 ? parsed.box_2d.map(Number) : null;
+          if (box && box.every((v) => Number.isFinite(v))) {
+            let [ymin, xmin, ymax, xmax] = box;
+            const maxVal = Math.max(ymin, xmin, ymax, xmax);
+            if (maxVal > 0 && maxVal <= 1) {
+              ymin *= 1000; xmin *= 1000; ymax *= 1000; xmax *= 1000;
+            }
+            if (xmax > xmin && ymax > ymin) {
+              xn = (xmin + xmax) / 2;
+              yn = (ymin + ymax) / 2;
+              boxW = xmax - xmin;
+              boxH = ymax - ymin;
+            }
+          }
+          const conf = Number(parsed.confidence ?? 0.72);
+          if (!Number.isFinite(xn) || !Number.isFinite(yn)) return { found: false as const };
+          if (xn > 0 && xn <= 1) xn *= 1000;
+          if (yn > 0 && yn <= 1) yn *= 1000;
+          if (xn < 4 || xn > 996 || yn < 4 || yn > 996 || conf < minConfidence) return { found: false as const };
+          // Enable zoomed sub-pixel refinement for small OR vertically-thin buttons so taps never land above/below
+          const needsZoomRefine = boxW > 0 && boxH > 0 && (boxW < 185 || boxH < 120);
+          return {
+            found: true as const,
+            xNorm: Math.round(xn),
+            yNorm: Math.round(yn),
+            boxW: Math.round(boxW),
+            boxH: Math.round(boxH),
+            needsZoomRefine,
+            confidence: conf,
+            matchedLabel: typeof parsed.matchedLabel === 'string' ? parsed.matchedLabel.trim().slice(0, 48) : targetDesc,
+          };
+        };
+
+        const runLoc = (model: string) =>
+          aiClient.models.generateContent({
+            model,
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  { inlineData: { data: validLiveFrame.data, mimeType: validLiveFrame.mimeType } },
+                  { text: locatorPrompt },
+                ],
+              },
+            ],
+            config: {
+              responseMimeType: 'application/json',
+              temperature: 0.0,
+              mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH,
+            },
+          });
+
+        try {
+          try {
+            const first = await withAttemptTimeout(runLoc(SECONDARY_MODEL), 16_000, abortCtrl.signal);
+            const p1 = parseLoc(first.text || '');
+            if (p1.found) return p1;
+          } catch (err) {
+            if (isRequestAbortedError(err) || abortCtrl.signal.aborted) return { found: false as const };
+          }
+          const second = await withAttemptTimeout(runLoc(FAST_RELIABLE_MODEL), 12_000, abortCtrl.signal);
+          return parseLoc(second.text || '');
+        } catch {
+          return { found: false as const };
+        }
+      };
+
+      for (const act of deviceActions) {
+        const actType = String(act.action || '').toLowerCase();
+        if (!isTapLike(actType)) continue;
+
+        // Stage 1: elementId (#N)
+        const elId = Number(act.elementId);
+        if (Number.isFinite(elId) && elId > 0 && snapNodesList.length > 0) {
+          const matchedNode = snapNodesList.find((n, idx) => (typeof n?.order === 'number' ? n.order : idx + 1) === Math.floor(elId));
+          if (matchedNode) {
+            const cx = Number(matchedNode.centerX || 0);
+            const cy = Number(matchedNode.centerY || 0);
+            const xn = typeof matchedNode.xNorm === 'number' ? matchedNode.xNorm : snapSw > 1 && cx > 0 ? Math.round((cx / snapSw) * 1000) : NaN;
+            const yn = typeof matchedNode.yNorm === 'number' ? matchedNode.yNorm : snapSh > 1 && cy > 0 ? Math.round((cy / snapSh) * 1000) : NaN;
+            if (cx > 0 && cy > 0) {
+              act.x = Math.round(cx);
+              act.y = Math.round(cy);
+            }
+            if (Number.isFinite(xn) && Number.isFinite(yn)) {
+              act.xNorm = xn;
+              act.yNorm = yn;
+            }
+            if (!act.text && (matchedNode.text || matchedNode.desc)) {
+              act.text = String(matchedNode.text || matchedNode.desc).slice(0, 60);
+            }
+            if (actType === 'tap_text') act.action = 'tap';
+            act.needsZoomRefine = false;
+            act.groundSource = 'element_id';
+            continue;
+          }
+        }
+
+        // Stage 2: Exact unambiguous label match in Android accessibility tree (NEVER loose substring!)
+        const labelHint = String(act.text || act.note || '').trim();
+        const exactNode = labelHint ? findExactNodeMatch(labelHint) : null;
+        if (exactNode) {
+          const cx = Number(exactNode.centerX || 0);
+          const cy = Number(exactNode.centerY || 0);
+          const xn = typeof exactNode.xNorm === 'number' ? exactNode.xNorm : snapSw > 1 && cx > 0 ? Math.round((cx / snapSw) * 1000) : NaN;
+          const yn = typeof exactNode.yNorm === 'number' ? exactNode.yNorm : snapSh > 1 && cy > 0 ? Math.round((cy / snapSh) * 1000) : NaN;
+          if (cx > 0 && cy > 0 && Number.isFinite(xn) && Number.isFinite(yn)) {
+            act.x = Math.round(cx);
+            act.y = Math.round(cy);
+            act.xNorm = xn;
+            act.yNorm = yn;
+            if (!act.text && (exactNode.text || exactNode.desc)) {
+              act.text = String(exactNode.text || exactNode.desc).slice(0, 60);
+            }
+            if (actType === 'tap_text') act.action = 'tap';
+            act.needsZoomRefine = false;
+            act.groundSource = 'node_exact';
+            continue;
+          }
+        }
+
+        // Stage 3: Visual pixel grounding (ALWAYS runs when no exact node matched!)
+        if (validLiveFrame && !abortCtrl.signal.aborted) {
+          const visualTarget = labelHint || effectivePrompt;
+          const g = await groundTargetVisually(visualTarget, hasUsableCoords(act) ? 0.30 : 0.24);
+          if (g.found && g.xNorm !== undefined && g.yNorm !== undefined) {
+            // Overwrite rough model xNorm/yNorm with tight box_2d visual center!
+            delete act.x;
+            delete act.y;
+            act.xNorm = g.xNorm;
+            act.yNorm = g.yNorm;
+            act.needsZoomRefine = g.needsZoomRefine === true;
+            act.groundSource = 'vision';
+            if (g.boxW && g.boxW > 0) act.boxW = g.boxW;
+            if (g.boxH && g.boxH > 0) act.boxH = g.boxH;
+            if (!act.text && g.matchedLabel) act.text = g.matchedLabel;
+            if (actType === 'tap_text') act.action = 'tap';
+          }
+        }
+      }
+
+      const prevAlreadySucceededAnyNonReadOnly = prevActionLogStrings.some((s) => {
+        if (!s.includes('-> ok') || s.includes('BUT search/enter')) return false;
+        const m = s.match(/step\s+\d+:\s*([a-z_]+)\(/i);
+        if (!m) return false;
+        return !['status', 'read_screen', 'screenshot', 'wait', 'scroll_down', 'scroll_up', 'scroll_left', 'scroll_right'].includes(
+          m[1].trim().toLowerCase()
+        );
+      });
+      const looksLikeTapRequest = /(?:اضغط|دوس|انقر|اكبس|كليك|اختار|فعل|بدل|حول|داكن|فاتح|مظهر|ليلي|نهاري|شغل|افتح|طق|فيديو|مقطع|شورت|ريل|زر|\btap\b|\bclick\b|\bpress\b|\bplay\b)/i.test(
+        normalizedPrompt
+      );
+      const isPureQuestion = /^[؟?]|\b(?:ما هو|ما هي|وش هو|وش هي|ليش|لماذا|كيف|اشرح)\b/i.test(normalizedPrompt) && !looksLikeTapRequest;
+
+      if (
+        deviceActions.length === 0 &&
+        validLiveFrame &&
+        !isPureQuestion &&
+        !prevAlreadySucceededAnyNonReadOnly &&
+        (looksLikeTapRequest || skydiveBlockedLeavingAction) &&
+        !abortCtrl.signal.aborted
+      ) {
+        const g = await groundTargetVisually(effectivePrompt, 0.24);
+        if (g.found && g.xNorm !== undefined && g.yNorm !== undefined) {
+          const label = g.matchedLabel || 'العنصر المطلوب';
+          deviceActions.push({
+            action: 'tap',
+            xNorm: g.xNorm,
+            yNorm: g.yNorm,
+            text: label,
+            needsZoomRefine: g.needsZoomRefine === true,
+            groundSource: 'vision',
+            ...(g.boxW && g.boxW > 0 ? { boxW: g.boxW } : {}),
+            ...(g.boxH && g.boxH > 0 ? { boxH: g.boxH } : {}),
+          });
+          finalReply = `أضغط الآن على «${label}».`;
+        } else if (skydiveBlockedLeavingAction) {
+          finalReply = 'ما لقيت هذا العنصر في الشاشة الحالية.';
+        }
+      }
+
+      // Filter already-succeeded duplicates in this same Skydive turn
+      const prevSucceededActionKeys = new Set<string>();
+      for (const entry of prevActionLogStrings) {
+        if (!entry.includes('-> ok') || entry.includes('BUT search/enter') || entry.includes('screenChanged=false')) continue;
+        const m = entry.match(/step\s+\d+:\s*([a-z_]+)\(([^)]*)\)\s*->\s*ok/i);
+        if (m) prevSucceededActionKeys.add(`${m[1].trim().toLowerCase()}|${m[2].trim().toLowerCase()}`);
+      }
+      if (prevSucceededActionKeys.size > 0 && deviceActions.length > 0) {
+        const filtered = deviceActions.filter((a) => {
+          const actName = String(a.action || '').trim().toLowerCase();
+          if (['status', 'read_screen', 'screenshot', 'wait'].includes(actName)) return true;
+          const targetKey = String(a.text || a.packageName || '').trim().slice(0, 32).toLowerCase();
+          if (prevSucceededActionKeys.has(`${actName}|${targetKey}`)) return false;
+          if (prevSucceededActionKeys.has(buildAndroidActionSignature(a))) return false;
+          return true;
+        });
+        if (filtered.length !== deviceActions.length) {
+          deviceActions.splice(0, deviceActions.length, ...filtered);
+        }
+      }
+
+      // Exact single-intent lock: keep ONLY the single matching action!
+      if (exactSingleIntent && deviceActions.length > 1) {
+        const matchIdx = deviceActions.findIndex((a) =>
+          doesActionFulfillSingleIntent(exactSingleIntent, String(a.action || ''))
+        );
+        if (matchIdx >= 0) {
+          const singleAct = deviceActions[matchIdx];
+          deviceActions.splice(0, deviceActions.length, singleAct);
+        }
+      }
+
+      const proposedFulfillsSingleIntent =
+        exactSingleIntent !== null &&
+        deviceActions.some((a) => doesActionFulfillSingleIntent(exactSingleIntent, String(a.action || '')));
+      const launchedAppOnFirstStep =
+        numericSkydiveStep === 1 &&
+        deviceActions.some((a) => ['launch', 'launch_app', 'open_browser', 'open_url'].includes(String(a.action || '').toLowerCase()));
+      const hasMultiStepConnector =
+        /(?:\s(?:ثم|بعدين|بعدها|وبعدين|وبعدها)\s|\sو(?:اضغط|اضغطي|اكتب|اكتبي|ابحث|ابحثي|دوس|دوسي|شغل|شغلي|مرر|مرري|اسحب|اسحبي|اختار|اختاري|ادخل|ادخلي|ارسل|ارسلي)|\b(?:then|and then|and tap|and click|and type|and search|and press)\b)/i.test(
+          effectivePrompt
+        );
+      const performedTerminalSingleAction = deviceActions.some((a) =>
+        [
+          'launch', 'launch_app', 'open_browser', 'open_url', 'open_settings',
+          'quick_settings', 'open_app_drawer', 'search', 'submit', 'search_key',
+          'tap', 'tap_text', 'double_tap', 'long_press', 'text',
+        ].includes(String(a.action || '').toLowerCase())
+      );
+      const prevAlreadySucceededNonSearchSubmit = prevActionLogStrings.some(
+        (s) => s.includes('-> ok') && !s.includes('BUT search/enter') && !s.includes('screenChanged=false')
+      );
+      const isSingleStepActionDone =
+        (proposedFulfillsSingleIntent ||
+          ((performedTerminalSingleAction || prevAlreadySucceededNonSearchSubmit) &&
+            !hasMultiStepConnector &&
+            (isGoalSingleStep || !/(?:مجلد|فولدر|folder)/i.test(effectivePrompt)))) &&
+        !hasPendingSearchSubmit;
+
+      const skydiveDone =
+        numericSkydiveStep >= numericSkydiveMax ||
+        deviceActions.length === 0 ||
+        isSingleStepActionDone ||
+        (!wantsSkydiveContinue && !(launchedAppOnFirstStep && hasMultiStepConnector));
+
+      console.log(
+        `[Skydive-Isolated] app=${String(screenSnapshot?.appPackage || 'unknown')} nodes=${snapNodesList.length} frame=${validLiveFrame ? `ok(${validLiveFrame.data.length}ch)` : 'MISSING'} actions=${deviceActions.length} done=${skydiveDone}`
+      );
+
+      res.json({
+        reply: finalReply,
+        replies: [finalReply],
+        ...(deviceActions.length > 0 ? { deviceActions } : {}),
+        skydiveDone,
+        ...(exactSingleIntent ? { exactSingleIntent } : {}),
+      });
+    } catch (error) {
+      if (isRequestAbortedError(error) || abortCtrl.signal.aborted || res.writableEnded) {
+        if (!res.writableEnded) res.status(499).end();
+        return;
+      }
+      const mapped = mapApiError(error);
+      res.status(mapped.status).json({ error: mapped.message });
+    } finally {
+      res.off('close', onClose);
+    }
+  };
+
+  app.post('/api/skydive/step', handleIsolatedSkydiveRequest);
+
   app.post('/api/chat', async (req: Request, res: Response) => {
+    // Hard isolation firewall: even legacy APKs sending skydiveOverlay=true to /api/chat
+    // NEVER touch the chat pipeline, chat tools, Overlord HUD, scripts, previews, or memory vault!
+    if (req.body && (req.body as { skydiveOverlay?: boolean }).skydiveOverlay === true) {
+      await handleIsolatedSkydiveRequest(req, res);
+      return;
+    }
     const uploadedFileNames: string[] = [];
     let ai: GoogleGenAI | null = null;
     const reqAbortController = new AbortController();
@@ -6720,7 +7445,7 @@ async function createApp() {
         extracted.dynamicWidgetCommands.length > 0 ||
         extracted.autoExecuteCommands.some((a) => a.action === 'open_overlord_hud');
 
-      if (!reqAbortController.signal.aborted && !alreadyHasOverlordOrWidget) {
+      if (!skydiveOverlay && !reqAbortController.signal.aborted && !alreadyHasOverlordOrWidget) {
         if (wantsOpenOverlordHud) {
           extracted.overlordCommands.push({ action: 'open_hud' });
           toolOutputs.overlordCommands = extracted.overlordCommands;
@@ -7739,13 +8464,13 @@ async function createApp() {
       const refinePrompt = [
         'You are a sub-pixel precision UI tap refiner for Android.',
         'This image is a MAGNIFIED ZOOMED CROP (2.4x–3.2x zoom) around a candidate button, icon, toggle, or text link.',
-        'There is a fine teal 0..1000 coordinate ruler along the TOP edge (X) and LEFT edge (Y), plus faint dashed guide hairlines at 250 / 500 / 750.',
+        'There is a fine teal 0..1000 coordinate ruler along the TOP edge (X), LEFT edge (Y), and RIGHT edge (Y), plus faint dashed guide hairlines at 250 / 500 / 750.',
         'COMPLETELY IGNORE the ruler ticks, ruler numbers, and dashed guide hairlines — they are measurement aids only.',
         `User request: "${safePrompt || safeTarget}"`,
         safeTarget ? `Target label/hint: "${safeTarget}"` : '',
         'Task: Locate the exact SMALL button, icon, glyph, toggle, close "×", menu "⋮", gear, language chip, or text inside THIS magnified crop.',
-        'Return tight bounding box "box_2d": [ymin, xmin, ymax, xmax] in 0..1000 relative to THIS magnified crop image, and its EXACT dead center "xNorm", "yNorm" in 0..1000.',
-        'Double-check your center against the teal TOP ruler (X) and LEFT ruler (Y) so the tap hits dead-center on the actual visual icon/text pixels (NOT empty margin beside it).',
+        'Return tight bounding box "box_2d": [ymin, xmin, ymax, xmax] in 0..1000 relative to THIS magnified crop image wrapping ONLY the visible button/icon/text glyph (NO empty padding or neighbor labels above/below!), and its EXACT dead center "xNorm", "yNorm" in 0..1000.',
+        'Double-check your center against the teal TOP ruler (X) AND both LEFT/RIGHT rulers (Y) so the tap hits dead-center vertically and horizontally on the actual visual icon/text pixels (NOT above, below, or on empty margin!).',
         'If the requested target is genuinely NOT visible inside this zoomed crop, return {"found": false}.',
         'Output ONLY strict JSON: {"found": boolean, "box_2d": [ymin, xmin, ymax, xmax], "xNorm": number, "yNorm": number, "confidence": number, "matchedLabel": string}',
       ]

@@ -478,7 +478,7 @@ class NawaAccessibilityService : AccessibilityService() {
         return bestNode
     }
 
-    private fun snapToSmallClickableCenter(x: Float, y: Float, maxRadiusPx: Float = 22f): Pair<Float, Float> {
+    private fun snapToSmallClickableCenter(x: Float, y: Float, maxRadiusPx: Float = 18f): Pair<Float, Float> {
         val (rw, rh) = getRealScreenSize()
         val roots = getTargetAppWindows()
         if (roots.isEmpty()) return Pair(x, y)
@@ -504,7 +504,7 @@ class NawaAccessibilityService : AccessibilityService() {
                 return
             }
             val isClickableSmall = (node.isClickable || node.isLongClickable) &&
-                nw in 16..155 && nh in 16..125 &&
+                nw in 16..140 && nh in 16..115 &&
                 node.className?.toString()?.contains("WebView", ignoreCase = true) != true
             if (isClickableSmall) {
                 val area = nw * nh
@@ -1671,8 +1671,8 @@ class NawaAccessibilityService : AccessibilityService() {
                 val editable = node.isEditable
                 val scrollable = node.isScrollable
                 node.getBoundsInScreen(rect)
-                val cx = rect.centerX()
-                val cy = rect.centerY()
+                val cx = rect.exactCenterX().toInt()
+                val cy = rect.exactCenterY().toInt()
                 val onScreen = !rect.isEmpty &&
                     rect.width() >= 14 && rect.height() >= 14 &&
                     rect.right > 0 && rect.left < rw &&

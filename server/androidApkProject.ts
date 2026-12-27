@@ -955,7 +955,7 @@ class NawaAccessibilityService : AccessibilityService() {
         return bestNode
     }
 
-    private fun snapToSmallClickableCenter(x: Float, y: Float, maxRadiusPx: Float = 22f): Pair<Float, Float> {
+    private fun snapToSmallClickableCenter(x: Float, y: Float, maxRadiusPx: Float = 18f): Pair<Float, Float> {
         val (rw, rh) = getRealScreenSize()
         val roots = getTargetAppWindows()
         if (roots.isEmpty()) return Pair(x, y)
@@ -981,7 +981,7 @@ class NawaAccessibilityService : AccessibilityService() {
                 return
             }
             val isClickableSmall = (node.isClickable || node.isLongClickable) &&
-                nw in 16..155 && nh in 16..125 &&
+                nw in 16..140 && nh in 16..115 &&
                 node.className?.toString()?.contains("WebView", ignoreCase = true) != true
             if (isClickableSmall) {
                 val area = nw * nh
@@ -2148,8 +2148,8 @@ class NawaAccessibilityService : AccessibilityService() {
                 val editable = node.isEditable
                 val scrollable = node.isScrollable
                 node.getBoundsInScreen(rect)
-                val cx = rect.centerX()
-                val cy = rect.centerY()
+                val cx = rect.exactCenterX().toInt()
+                val cy = rect.exactCenterY().toInt()
                 val onScreen = !rect.isEmpty &&
                     rect.width() >= 14 && rect.height() >= 14 &&
                     rect.right > 0 && rect.left < rw &&
@@ -3311,6 +3311,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 import android.os.BatteryManager
 import android.speech.tts.TextToSpeech
@@ -3344,6 +3345,8 @@ class NawaOverlayService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private val cancelLoop = AtomicBoolean(false)
+    private val overlayHideDepth = AtomicInteger(0)
+    @Volatile private var overlayWasVisibleAtOuterHide = false
     @Volatile private var pendingSteerPrompt: String? = null
     @Volatile private var lastObservedPackage: String = ""
     @Volatile private var lastObservedFingerprint: String = ""
@@ -4566,36 +4569,43 @@ class NawaOverlayService : Service() {
     }
 
     private fun <T> runWithOverlayHidden(settleBeforeMs: Long = 160L, block: () -> T): T {
-        val wasVisible = if (Looper.myLooper() == Looper.getMainLooper()) {
-            rootView?.visibility == View.VISIBLE
-        } else {
-            val checkLatch = CountDownLatch(1)
-            val visRef = AtomicBoolean(false)
-            mainHandler.post {
+        val depth = overlayHideDepth.incrementAndGet()
+        if (depth == 1) {
+            val wasVisible = if (Looper.myLooper() == Looper.getMainLooper()) {
                 val vis = rootView?.visibility == View.VISIBLE
-                visRef.set(vis)
                 if (vis) {
                     rootView?.alpha = 0f
                     rootView?.visibility = View.INVISIBLE
                     rootView?.invalidate()
                 }
-                checkLatch.countDown()
+                vis
+            } else {
+                val checkLatch = CountDownLatch(1)
+                val visRef = AtomicBoolean(false)
+                mainHandler.post {
+                    val vis = rootView?.visibility == View.VISIBLE
+                    visRef.set(vis)
+                    if (vis) {
+                        rootView?.alpha = 0f
+                        rootView?.visibility = View.INVISIBLE
+                        rootView?.invalidate()
+                    }
+                    checkLatch.countDown()
+                }
+                try { checkLatch.await(350L, TimeUnit.MILLISECONDS) } catch (_: Throwable) {}
+                visRef.get()
             }
-            try { checkLatch.await(350L, TimeUnit.MILLISECONDS) } catch (_: Throwable) {}
-            visRef.get()
-        }
-        if (wasVisible && Looper.myLooper() == Looper.getMainLooper()) {
-            rootView?.alpha = 0f
-            rootView?.visibility = View.INVISIBLE
-            rootView?.invalidate()
-        }
-        if (wasVisible) {
-            try { Thread.sleep(settleBeforeMs) } catch (_: Throwable) {}
+            overlayWasVisibleAtOuterHide = wasVisible
+            if (wasVisible) {
+                try { Thread.sleep(settleBeforeMs) } catch (_: Throwable) {}
+            }
         }
         return try {
             block()
         } finally {
-            if (wasVisible) {
+            val remaining = overlayHideDepth.decrementAndGet().coerceAtLeast(0)
+            if (remaining == 0 && overlayWasVisibleAtOuterHide) {
+                overlayWasVisibleAtOuterHide = false
                 mainHandler.post {
                     rootView?.alpha = 1f
                     rootView?.visibility = View.VISIBLE
@@ -4685,10 +4695,7 @@ class NawaOverlayService : Service() {
             var autoCollapsedForRun = false
             try {
                 val baseUrl = BridgeConfig.getServerUrl(this).trimEnd('/')
-                val memoryArr = try { JSONArray(BridgeConfig.getSkydiveMemoryJson(this)) } catch (_: Throwable) { JSONArray() }
-                val historyArr = try { JSONArray(BridgeConfig.getSkydiveHistoryJson(this)) } catch (_: Throwable) { JSONArray() }
                 val installedAppsArr = collectInstalledAppsJson()
-                val liveCtx = buildLiveContextString()
 
                 for (step in 1..maxSteps) {
                     if (cancelLoop.get()) {
@@ -4736,27 +4743,11 @@ class NawaOverlayService : Service() {
                     val beforeFingerprint = computeScreenFingerprint(screenSnap)
                     val currentPkg = screenSnap?.optString("appPackage", "").orEmpty()
                     val nodeCount = screenSnap?.optJSONArray("nodes")?.length() ?: 0
-                    val appSwitched = currentPkg.isNotEmpty() && lastObservedPackage.isNotEmpty() && currentPkg != lastObservedPackage
-                    val pageChanged = beforeFingerprint.isNotEmpty() && lastObservedFingerprint.isNotEmpty() && beforeFingerprint != lastObservedFingerprint
                     if (currentPkg.isNotEmpty()) {
                         lastObservedPackage = currentPkg
                     }
                     if (beforeFingerprint.isNotEmpty()) {
                         lastObservedFingerprint = beforeFingerprint
-                    }
-                    // Clear stale history whenever app OR page changes (prevents seeing old tabs/screens!)
-                    val cleanHistoryForStep = JSONArray()
-                    if (!appSwitched && !pageChanged && historyArr.length() > 0) {
-                        val hStart = (historyArr.length() - 2).coerceAtLeast(0)
-                        for (hi in hStart until historyArr.length()) {
-                            val hItem = historyArr.optJSONObject(hi) ?: continue
-                            val hRole = hItem.optString("role", "")
-                            val hText = hItem.optString("text", "")
-                            if (hRole == "model" && (hText.contains("لم أتمكن") || hText.contains("لم اتمكن") || hText.contains("ما قدرت") || hText.contains("لا يوجد") || hText.contains("YouTube") && !currentPkg.contains("youtube"))) {
-                                continue
-                            }
-                            cleanHistoryForStep.put(hItem)
-                        }
                     }
                     lastCapturedScreenSnap = screenSnap
                     val wantsShot = (a11y != null || canCaptureLive) && (step >= 2 || needsScreenshotForPrompt(activePrompt, nodeCount, currentPkg))
@@ -4766,22 +4757,12 @@ class NawaOverlayService : Service() {
                         updateLiveStatus("⚠ تعذّر التقاط الشاشة ($reason)")
                     }
 
-                    val conn = (URL("\${baseUrl}/api/chat").openConnection() as HttpURLConnection).apply {
-                        requestMethod = "POST"
-                        doOutput = true
-                        connectTimeout = 15000
-                        readTimeout = 50000
-                        setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                    }
                     val prevArr = JSONArray()
                     for (entry in executedLog) prevArr.put(entry)
 
+                    // Pure isolated Skydive payload (ZERO chat history, ZERO memory vault, ZERO chat mode!)
                     val payload = JSONObject().apply {
                         put("message", activePrompt)
-                        put("history", cleanHistoryForStep)
-                        put("memoryEntries", memoryArr)
-                        put("liveContext", liveCtx)
-                        put("mode", "chat")
                         put("skydiveOverlay", true)
                         put("skydiveStep", step)
                         put("skydiveMaxSteps", maxSteps)
@@ -4790,7 +4771,6 @@ class NawaOverlayService : Service() {
                             put("skydiveSteerNote", activeSteerNote)
                         }
                         put("hasAccessibility", a11y != null)
-                        // Nawa types autonomously on ANY user keyboard via Accessibility/Paste/IME Enter
                         put("hasKeyboard", true)
                         put("visionAlwaysOn", true)
                         put("installedApps", installedAppsArr)
@@ -4825,16 +4805,15 @@ class NawaOverlayService : Service() {
                     var text = ""
                     var json = JSONObject()
                     var attempt = 0
+                    var endpointPath = "/api/skydive/step"
                     val payloadStr = payload.toString()
                     while (attempt < 2) {
-                        val reqConn = if (attempt == 0) conn else {
-                            (URL("\${baseUrl}/api/chat").openConnection() as HttpURLConnection).apply {
-                                requestMethod = "POST"
-                                doOutput = true
-                                connectTimeout = 15000
-                                readTimeout = 50000
-                                setRequestProperty("Content-Type", "application/json; charset=utf-8")
-                            }
+                        val reqConn = (URL("\${baseUrl}\${endpointPath}").openConnection() as HttpURLConnection).apply {
+                            requestMethod = "POST"
+                            doOutput = true
+                            connectTimeout = 15000
+                            readTimeout = 50000
+                            setRequestProperty("Content-Type", "application/json; charset=utf-8")
                         }
                         OutputStreamWriter(reqConn.outputStream, Charsets.UTF_8).use { writer ->
                             writer.write(payloadStr)
@@ -4843,6 +4822,11 @@ class NawaOverlayService : Service() {
                         val stream = if (code in 200..299) reqConn.inputStream else reqConn.errorStream
                         text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
                         json = try { JSONObject(text) } catch (_: Throwable) { JSONObject() }
+                        if (code == 404 && endpointPath == "/api/skydive/step" && attempt == 0 && !cancelLoop.get()) {
+                            endpointPath = "/api/chat"
+                            attempt++
+                            continue
+                        }
                         if ((code == 429 || code == 503) && attempt == 0 && !cancelLoop.get()) {
                             updateLiveStatus("↻ أعيد المحاولة...")
                             mainHandler.post { replyView?.text = "الخادم مزدحم لحظياً — أعيد المحاولة تلقائياً..." }
@@ -4996,22 +4980,6 @@ class NawaOverlayService : Service() {
                             }
                         }
                     }
-                    if (stepExecutedCount == 0 && !isTapOrInAppIntent && !cancelLoop.get() && userExplicitlyAskedToLeaveCurrentApp(activePrompt)) {
-                        val launches = json.optJSONArray("externalAppLaunches")
-                            ?: json.optJSONObject("toolOutputs")?.optJSONArray("externalAppLaunches")
-                        if (launches != null && launches.length() > 0) {
-                            for (i in 0 until launches.length()) {
-                                if (cancelLoop.get()) break
-                                val item = launches.optJSONObject(i) ?: continue
-                                if (executeExternalLaunchItem(item, activePrompt)) {
-                                    stepExecutedCount += 1
-                                    anyActionExecutedOverall = true
-                                    stepChangedApp = true
-                                    executedLog.add("step $step: launch_external(\${item.optString("appLabel", item.optString("appId", ""))}) -> ok")
-                                }
-                            }
-                        }
-                    }
 
                     // Local safety fallback ONLY on step 1 for clear app/system/search commands (never leave app for button/tap commands!)
                     val np = normArabic(activePrompt)
@@ -5152,20 +5120,17 @@ class NawaOverlayService : Service() {
     }
 
     private fun appendHistoryTurn(userText: String, modelText: String) {
+        // Skydive runs 100% independently from Chat Nawa — do NOT push overlay commands into chat outbox!
         try {
-            val now = System.currentTimeMillis()
             val prev = try { JSONArray(BridgeConfig.getSkydiveHistoryJson(this)) } catch (_: Throwable) { JSONArray() }
-            prev.put(JSONObject().put("role", "user").put("text", userText.take(600)))
-            prev.put(JSONObject().put("role", "model").put("text", modelText.take(600)))
+            prev.put(JSONObject().put("role", "user").put("text", userText.take(300)))
+            prev.put(JSONObject().put("role", "model").put("text", modelText.take(300)))
             val trimmed = JSONArray()
-            val start = (prev.length() - 10).coerceAtLeast(0)
+            val start = (prev.length() - 6).coerceAtLeast(0)
             for (i in start until prev.length()) {
                 trimmed.put(prev.get(i))
             }
             BridgeConfig.setSkydiveHistoryJson(this, trimmed.toString())
-            // Queue BOTH messages into outbox so Nawa's real conversation in the app receives them!
-            BridgeConfig.appendSkydiveOutboxMessage(this, "sky_u_$now", "user", userText, now)
-            BridgeConfig.appendSkydiveOutboxMessage(this, "sky_m_\${now + 1}", "model", modelText, now + 1)
         } catch (_: Throwable) {}
     }
 
@@ -5512,7 +5477,9 @@ class NawaOverlayService : Service() {
                             y = elHit.second
                         }
                         val holdDur = act.optLong("durationMs", 780L).coerceIn(600L, 3500L)
-                        if (x >= 0f && y >= 0f && act.optBoolean("needsZoomRefine", false) && act.optInt("elementId", -1) <= 0) {
+                        val groundSrc = act.optString("groundSource", "")
+                        val isExactNode = groundSrc == "element_id" || groundSrc == "node_exact" || act.optInt("elementId", -1) > 0
+                        if (x >= 0f && y >= 0f && !isExactNode && act.optBoolean("needsZoomRefine", false)) {
                             NawaVisualCursor.showStatus(this, "🎯 أدقّق التصويب...", 1600L)
                             val refined = refineTapWithZoomCrop(act, userPrompt, rw, rh, x, y)
                             if (refined != null) {
@@ -6549,21 +6516,26 @@ object NawaLiveScreenCapture {
                 canvas.drawLine(gx, 0f, gx, h, p)
                 canvas.drawLine(0f, gy, w, gy, p)
             }
+            val txtFm = txtPaint.fontMetrics
+            val yTextOff = -(txtFm.ascent + txtFm.descent) / 2f
             val ticks = intArrayOf(100, 200, 300, 400, 500, 600, 700, 800, 900)
             for (tv in ticks) {
                 val fx = w * (tv / 1000f)
                 val fy = h * (tv / 1000f)
                 canvas.drawLine(fx, 0f, fx, 6f, tickPaint)
                 canvas.drawLine(0f, fy, 6f, fy, tickPaint)
+                canvas.drawLine(w - 6f, fy, w, fy, tickPaint)
                 if (tv % 200 == 0) {
                     val tw = 26f
-                    val th = 12f
+                    val th = 13f
                     canvas.drawRect(fx - tw / 2f, 0f, fx + tw / 2f, th, bgPaint)
-                    canvas.drawText(tv.toString(), fx, th - 2f, txtPaint)
-                    val lw = 26f
-                    val lh = 12f
+                    canvas.drawText(tv.toString(), fx, th / 2f + yTextOff, txtPaint)
+                    val lw = 28f
+                    val lh = 13f
                     canvas.drawRect(0f, fy - lh / 2f, lw, fy + lh / 2f, bgPaint)
-                    canvas.drawText(tv.toString(), lw / 2f, fy + 3.5f, txtPaint)
+                    canvas.drawText(tv.toString(), lw / 2f, fy + yTextOff, txtPaint)
+                    canvas.drawRect(w - lw, fy - lh / 2f, w, fy + lh / 2f, bgPaint)
+                    canvas.drawText(tv.toString(), w - lw / 2f, fy + yTextOff, txtPaint)
                 }
             }
             val out = ByteArrayOutputStream()
@@ -6609,12 +6581,20 @@ object NawaLiveScreenCapture {
             bgHandler = handler
 
             val wm = appCtx.getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            val metrics = DisplayMetrics()
-            @Suppress("DEPRECATION")
-            wm.defaultDisplay.getRealMetrics(metrics)
-            val realW = metrics.widthPixels.coerceAtLeast(360)
-            val realH = metrics.heightPixels.coerceAtLeast(640)
-            val density = metrics.densityDpi.coerceAtLeast(160)
+            val realW: Int
+            val realH: Int
+            val density = appCtx.resources.displayMetrics.densityDpi.coerceAtLeast(160)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                val b = wm.currentWindowMetrics.bounds
+                realW = b.width().coerceAtLeast(360)
+                realH = b.height().coerceAtLeast(640)
+            } else {
+                val metrics = DisplayMetrics()
+                @Suppress("DEPRECATION")
+                wm.defaultDisplay.getRealMetrics(metrics)
+                realW = metrics.widthPixels.coerceAtLeast(360)
+                realH = metrics.heightPixels.coerceAtLeast(640)
+            }
 
             // Crisp up to 1080p scale for tiny corner Arabic/English buttons & video thumbnails
             val maxEdge = 1080f
@@ -6710,14 +6690,20 @@ object NawaLiveScreenCapture {
         val h = out.height.toFloat()
         val canvas = Canvas(out)
 
-        // 1. Ultra-clean 0..1000 coordinate ruler (edge ticks every 100 + faint dashed hairlines at 250/500/750)
+        // 1. Ultra-clean 0..1000 coordinate ruler on TOP (X) plus BOTH LEFT & RIGHT edges (Y)
+        // with true fontMetrics vertical centering so tall 20:9 buttons never drift above/below!
         val dashedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(26, 45, 212, 191)
+            color = Color.argb(24, 45, 212, 191)
             strokeWidth = 1.0f
             pathEffect = DashPathEffect(floatArrayOf(8f, 12f), 0f)
         }
+        val midDashedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(46, 45, 212, 191)
+            strokeWidth = 1.3f
+            pathEffect = DashPathEffect(floatArrayOf(10f, 10f), 0f)
+        }
         val tickBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.argb(150, 15, 23, 42)
+            color = Color.argb(145, 15, 23, 42)
         }
         val tickTxtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb(235, 94, 234, 212)
@@ -6725,25 +6711,31 @@ object NawaLiveScreenCapture {
             isFakeBoldText = true
             textAlign = Paint.Align.CENTER
         }
-        for (gv in intArrayOf(250, 500, 750)) {
-            val gx = w * (gv / 1000f)
-            val gy = h * (gv / 1000f)
-            canvas.drawLine(gx, 0f, gx, h, dashedPaint)
-            canvas.drawLine(0f, gy, w, gy, dashedPaint)
-        }
+        val tickFm = tickTxtPaint.fontMetrics
+        val tickYOff = -(tickFm.ascent + tickFm.descent) / 2f
         val tw = (w * 0.038f).coerceIn(28f, 40f)
-        val th = (w * 0.020f).coerceIn(14f, 20f)
+        val th = (w * 0.020f).coerceIn(15f, 22f)
         for (tv in intArrayOf(100, 200, 300, 400, 500, 600, 700, 800, 900)) {
             val fx = w * (tv / 1000f)
             val fy = h * (tv / 1000f)
+            val lineP = if (tv == 500) midDashedPaint else dashedPaint
+            canvas.drawLine(fx, 0f, fx, h, lineP)
+            canvas.drawLine(0f, fy, w, fy, lineP)
             canvas.drawRect(fx - tw / 2f, 0f, fx + tw / 2f, th, tickBgPaint)
-            canvas.drawText(tv.toString(), fx, th - 3f, tickTxtPaint)
+            canvas.drawText(tv.toString(), fx, th / 2f + tickYOff, tickTxtPaint)
             canvas.drawRect(0f, fy - th / 2f, tw, fy + th / 2f, tickBgPaint)
-            canvas.drawText(tv.toString(), tw / 2f, fy + th * 0.25f, tickTxtPaint)
+            canvas.drawText(tv.toString(), tw / 2f, fy + tickYOff, tickTxtPaint)
+            canvas.drawRect(w - tw, fy - th / 2f, w, fy + th / 2f, tickBgPaint)
+            canvas.drawText(tv.toString(), w - tw / 2f, fy + tickYOff, tickTxtPaint)
         }
 
         // 2. Non-obstructing Set-of-Mark (#N) boxes for key interactive controls (matches screenSnapshot.nodes order!)
-        if (nodes != null && nodes.length() > 0 && screenWidth > 0 && screenHeight > 0) {
+        val aspectOk = if (screenWidth > 0 && screenHeight > 0 && h > 0f) {
+            val bmpRatio = w / h
+            val snapRatio = screenWidth.toFloat() / screenHeight.toFloat()
+            kotlin.math.abs(bmpRatio - snapRatio) < 0.08f
+        } else false
+        if (nodes != null && nodes.length() > 0 && screenWidth > 0 && screenHeight > 0 && aspectOk) {
             val sx = w / screenWidth.toFloat()
             val sy = h / screenHeight.toFloat()
             val boxRegex = Regex("\\\\[(\\\\d+),(\\\\d+)\\\\]\\\\[(\\\\d+),(\\\\d+)\\\\]")
@@ -6761,6 +6753,8 @@ object NawaLiveScreenCapture {
                 isFakeBoldText = true
                 textAlign = Paint.Align.CENTER
             }
+            val badgeFm = badgeTxtPaint.fontMetrics
+            val badgeYOff = -(badgeFm.ascent + badgeFm.descent) / 2f
             var drawnCount = 0
             for (i in 0 until nodes.length()) {
                 if (drawnCount >= 28) break
@@ -6788,9 +6782,9 @@ object NawaLiveScreenCapture {
                 val padX = (w * 0.006f).coerceIn(4f, 8f)
                 val badgeW = (badgeTxtPaint.measureText(label) + padX * 2f).coerceAtLeast(18f)
                 val badgeH = (badgeTxtPaint.textSize + 5f).coerceAtLeast(15f)
-                // Prefer placing badge just above the top-left corner so the interior text remains 100% readable
-                val bx = left.coerceIn(0f, (w - badgeW).coerceAtLeast(0f))
-                val by = if (top - badgeH >= th + 2f) top - badgeH else top.coerceIn(0f, (h - badgeH).coerceAtLeast(0f))
+                // Tuck compact badge inside top-left corner of medium/large controls so stacked rows never obscure the button above!
+                val bx = (if (bw >= badgeW + 6f) left + 2f else left).coerceIn(0f, (w - badgeW).coerceAtLeast(0f))
+                val by = (if (bh >= badgeH + 6f) top + 2f else (if (top - badgeH >= th + 2f) top - badgeH else top)).coerceIn(0f, (h - badgeH).coerceAtLeast(0f))
                 val badgeRect = RectF(bx, by, bx + badgeW, by + badgeH)
                 if (placedBadges.any { RectF.intersects(it, badgeRect) }) continue
                 placedBadges.add(badgeRect)
@@ -6801,15 +6795,15 @@ object NawaLiveScreenCapture {
                     else -> Color.argb(150, 6, 182, 212)
                 }
                 val bgCol = when {
-                    editable || role == "search_box" -> Color.argb(205, 180, 83, 9)
-                    role == "card_or_video" -> Color.argb(190, 4, 120, 87)
-                    else -> Color.argb(190, 14, 116, 144)
+                    editable || role == "search_box" -> Color.argb(190, 180, 83, 9)
+                    role == "card_or_video" -> Color.argb(175, 4, 120, 87)
+                    else -> Color.argb(175, 14, 116, 144)
                 }
                 boxPaint.color = strokeCol
                 badgeBgPaint.color = bgCol
                 canvas.drawRoundRect(RectF(left, top, right, bottom), 5f, 5f, boxPaint)
                 canvas.drawRoundRect(badgeRect, 4f, 4f, badgeBgPaint)
-                canvas.drawText(label, badgeRect.centerX(), badgeRect.bottom - 3.5f, badgeTxtPaint)
+                canvas.drawText(label, badgeRect.centerX(), badgeRect.centerY() + badgeYOff, badgeTxtPaint)
                 drawnCount++
             }
         }
