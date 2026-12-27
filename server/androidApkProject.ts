@@ -2307,7 +2307,7 @@ class NawaOverlayService : Service() {
             setHintTextColor(Color.parseColor("#9CA3AF"))
             setTextColor(Color.WHITE)
             textSize = 12.5f
-            singleLine = true
+            setSingleLine(true)
             imeOptions = EditorInfo.IME_ACTION_SEND
             background = roundedBg("#22FFFFFF", "#2AFFFFFF", 12)
             setPadding(dp(10), dp(7), dp(10), dp(7))
