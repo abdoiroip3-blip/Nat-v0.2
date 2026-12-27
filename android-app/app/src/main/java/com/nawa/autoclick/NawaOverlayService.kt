@@ -40,9 +40,11 @@ import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * New Skydive Overlay (v2):
- * - Uses ONLY System 1 (Structured Screen-Map Index) and System 2 (Literal Command Plan Compiler & Executor).
- * - Zero screenshots, zero MediaProjection, zero coordinate tapping, zero visual cursor, zero autonomous actions.
+ * Skydive Overlay (v2):
+ * - System 1: Structured Screen-Map Index (silent internal lookup; zero screenshots, zero preview menu).
+ * - System 2: On-Device Literal Command Compiler & Semantic Executor (zero coordinates, zero autonomous actions).
+ *   Executes clear literal commands locally with zero server dependency, and calls the server only when
+ *   natural-language phrasing cannot be matched deterministically.
  */
 class NawaOverlayService : Service() {
 
@@ -73,6 +75,19 @@ class NawaOverlayService : Service() {
     private var isExpanded = true
     private var isBusy = false
     private var isOverlayFocusable = false
+
+    private data class HttpReply(
+        val code: Int,
+        val body: String?,
+        val error: String?
+    )
+
+    private data class LocalCompileResult(
+        val status: String,
+        val reply: String,
+        val step: JSONObject?,
+        val remainingClauses: List<String>
+    )
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -112,7 +127,7 @@ class NawaOverlayService : Service() {
         }
         val notification = builder
             .setContentTitle("نواة · سكاي دايف")
-            .setContentText("نظام خريطة العناصر والتنفيذ الحرفي نشط")
+            .setContentText("التنفيذ الحرفي نشط")
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .build()
         try {
@@ -204,7 +219,7 @@ class NawaOverlayService : Service() {
             minimumWidth = dp(292)
         }
 
-        // Header row
+        // Header row (no screen-preview menu button!)
         val header = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -220,7 +235,7 @@ class NawaOverlayService : Service() {
             textSize = 14f
         }
         val subtitleView = TextView(this).apply {
-            text = "خريطة العناصر · تنفيذ حرفي فقط"
+            text = "تنفيذ حرفي فقط"
             setTextColor(Color.parseColor("#6EE7B7"))
             textSize = 10.5f
         }
@@ -229,7 +244,6 @@ class NawaOverlayService : Service() {
         titleCol.addView(subtitleView)
         header.addView(titleCol)
 
-        val mapBtn = iconButton("📋") { previewScreenMap() }
         val spkBtn = iconButton(if (speakerOn) "🔊" else "🔇") {
             speakerOn = !speakerOn
             speakerBtnView?.text = if (speakerOn) "🔊" else "🔇"
@@ -238,7 +252,6 @@ class NawaOverlayService : Service() {
         val minBtn = iconButton("—") { toggleExpanded(false) }
         val closeBtn = iconButton("✕") { stopSelf() }
 
-        header.addView(mapBtn)
         header.addView(spkBtn)
         header.addView(minBtn)
         header.addView(closeBtn)
@@ -262,7 +275,7 @@ class NawaOverlayService : Service() {
             setPadding(0, 0, 0, dp(4))
         }
         val rView = TextView(this).apply {
-            text = "جاهزة. سأنفّذ فقط ما تطلبه بالحرف عبر خريطة العناصر — بدون تصوير الشاشة أو ضغط عشوائي."
+            text = "جاهزة. اكتب أو قل أمرك وسأنفّذه بالحرف فقط."
             setTextColor(Color.parseColor("#E5E7EB"))
             textSize = 12f
         }
@@ -464,16 +477,6 @@ class NawaOverlayService : Service() {
         } catch (_: Throwable) {}
     }
 
-    private fun previewScreenMap() {
-        val a11y = NawaAccessibilityService.instance
-        if (a11y == null) {
-            setReply("فعّل صلاحية «نواة — خريطة العناصر» في تسهيل الاستخدام أولاً.")
-            return
-        }
-        val preview = a11y.formatScreenMapPreview(16)
-        setReply(preview)
-    }
-
     private fun submitInput() {
         val raw = inputView?.text?.toString()?.trim().orEmpty()
         if (raw.isEmpty()) return
@@ -563,9 +566,8 @@ class NawaOverlayService : Service() {
     }
 
     /**
-     * Sends the literal command + current Screen-Map (no screenshots!) to /api/skydive/command,
-     * executes ONLY verified semantic plan steps, and only proceeds through explicit remainingClauses
-     * (from user connectors like "ثم"/"بعدين"/"then") with a fresh Screen-Map each step.
+     * Executes clear literal commands DIRECTLY ON THE DEVICE (no server required!),
+     * and calls the server only when natural phrasing cannot be matched deterministically.
      */
     private fun runLiteralPlanChain(initialCommand: String) {
         try {
@@ -583,31 +585,59 @@ class NawaOverlayService : Service() {
                     .put("elementCount", 0)
                     .put("elements", JSONArray())
 
-                val reqBody = JSONObject()
-                    .put("message", pendingCommand)
-                    .put("screenMap", screenMap)
-                    .put("installedApps", installedApps)
-                    .put("hasAccessibility", a11y != null)
+                // Stage 1: On-device deterministic literal compiler (works even offline / without server update)
+                val local = compileLocalLiteralPlan(pendingCommand, screenMap, installedApps)
+                var status = local.status
+                var replyText = local.reply
+                var step: JSONObject? = local.step
+                var remainingList = local.remainingClauses
 
-                val respRaw = postJson("$baseUrl/api/skydive/command", reqBody)
-                if (cancelRequested.get()) break
-                if (respRaw.isNullOrBlank()) {
-                    setReplyAndSpeak("تعذّر الاتصال بخادم نواة — لم أنفّذ أي إجراء.")
-                    break
+                // Stage 2: Server text-only JSON planner fallback (only for unmatched phrasing)
+                if (status == "needs_ai_plan") {
+                    val reqBody = JSONObject()
+                        .put("message", pendingCommand)
+                        .put("screenMap", screenMap)
+                        .put("installedApps", installedApps)
+                        .put("hasAccessibility", a11y != null)
+
+                    var respHttp = postJsonWithStatus("$baseUrl/api/skydive/command", reqBody)
+                    if (respHttp.code == 404 || respHttp.code == 405) {
+                        respHttp = postJsonWithStatus("$baseUrl/api/skydive/step", reqBody)
+                    }
+                    if (cancelRequested.get()) break
+
+                    if (respHttp.code !in 200..299 || respHttp.body.isNullOrBlank()) {
+                        val msg = when {
+                            respHttp.code == 404 || respHttp.code == 405 ->
+                                "الخادم المنشور يحتاج إعادة نشر لتفعيل فهم الصيغ الحرة. الأوامر المباشرة (اضغط / افتح / اكتب / انزل / رجوع) تعمل محلياً فوراً."
+                            respHttp.code > 0 ->
+                                "الخادم أعاد خطأ (${respHttp.code}) — لم أنفّذ أي إجراء."
+                            else ->
+                                "لا يوجد اتصال بخادم نواة حالياً — جرّب أمراً مباشراً (مثل: اضغط / افتح / اكتب / انزل / رجوع)."
+                        }
+                        setReplyAndSpeak(msg)
+                        break
+                    }
+
+                    val resp = JSONObject(respHttp.body)
+                    status = resp.optString("status")
+                    replyText = resp.optString("reply").ifEmpty { "لم أنفّذ أي إجراء." }
+                    val plan = resp.optJSONArray("plan") ?: JSONArray()
+                    step = if (plan.length() > 0) plan.getJSONObject(0) else null
+                    val remainingArr = resp.optJSONArray("remainingClauses") ?: JSONArray()
+                    val parsedRem = ArrayList<String>()
+                    for (i in 0 until remainingArr.length()) {
+                        val part = remainingArr.optString(i).trim()
+                        if (part.isNotEmpty()) parsedRem.add(part)
+                    }
+                    remainingList = parsedRem
                 }
 
-                val resp = JSONObject(respRaw)
-                val status = resp.optString("status")
-                val replyText = resp.optString("reply").ifEmpty { "لم أنفّذ أي إجراء." }
-                val plan = resp.optJSONArray("plan") ?: JSONArray()
-                val remaining = resp.optJSONArray("remainingClauses") ?: JSONArray()
-
-                if (status != "ready" || plan.length() == 0) {
+                if (status != "ready" || step == null) {
                     setReplyAndSpeak(replyText)
                     break
                 }
 
-                val step = plan.getJSONObject(0)
                 val op = step.optString("op").uppercase()
                 if (op == "NO_OP") {
                     setReplyAndSpeak(replyText)
@@ -615,7 +645,7 @@ class NawaOverlayService : Service() {
                 }
 
                 if (a11y == null) {
-                    setReplyAndSpeak("صلاحية «نواة — خريطة العناصر» غير مفعّلة.")
+                    setReplyAndSpeak("صلاحية «نواة — خريطة العناصر» غير مفعّلة في تسهيل الاستخدام.")
                     break
                 }
 
@@ -624,17 +654,11 @@ class NawaOverlayService : Service() {
                 val execMsg = exec.optString("message").ifEmpty { replyText }
                 setReplyAndSpeak(execMsg)
 
-                if (!execOk || remaining.length() == 0) {
+                if (!execOk || remainingList.isEmpty()) {
                     break
                 }
 
-                val nextParts = ArrayList<String>()
-                for (i in 0 until remaining.length()) {
-                    val part = remaining.optString(i).trim()
-                    if (part.isNotEmpty()) nextParts.add(part)
-                }
-                if (nextParts.isEmpty()) break
-                pendingCommand = nextParts.joinToString(" ثم ")
+                pendingCommand = remainingList.joinToString(" ثم ")
                 clausesExecuted += 1
                 try {
                     Thread.sleep(900L)
@@ -647,6 +671,300 @@ class NawaOverlayService : Service() {
         } finally {
             updateBusyState(false)
         }
+    }
+
+    // --- On-Device Literal Command Engine (mirrors server/skydiveCommandEngine.ts) ---
+
+    private fun normalizeText(raw: String): String {
+        return raw.lowercase(Locale.ROOT)
+            .replace(Regex("[\\u200B-\\u200F\\u202A-\\u202E\\u2066-\\u2069\\uFEFF\\u00A0]"), " ")
+            .replace(Regex("[\"'«»“”‘’]"), "")
+            .replace(Regex("[أإآ]"), "ا")
+            .replace("ة", "ه")
+            .replace("ى", "ي")
+            .replace(Regex("[\\u064B-\\u0652]"), "")
+            .replace(Regex("[^\\p{L}\\p{N}\\s._:-]+"), " ")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+    }
+
+    private fun stripLeadingDefinite(raw: String): String {
+        return raw
+            .replace(Regex("^(?:زر|ايقونه|خيار|قائمه|تبويب|عنصر|كلمه|رابط|تطبيق|برنامج|لعبه|الزر|الايقونه|الخيار|التطبيق|البرنامج|اللعبه)\\s+", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("^ال(?=\\S{2,})"), "")
+            .trim()
+    }
+
+    private fun isNonActionOrNegated(rawPrompt: String): Boolean {
+        val trimmed = rawPrompt.trim()
+        val p = normalizeText(trimmed)
+        if (p.isEmpty()) return true
+
+        if (Regex("^(?:توقف|توقفي|قف|قفي|اقف|وقف|وقفي|خلاص|بس|الغاء|الغي|لا\\s+تعمل\\s+شيء|لا\\s+تسوي\\s+شي|stop|cancel|halt)$", RegexOption.IGNORE_CASE).matches(p)) {
+            return true
+        }
+        if (Regex("^(?:لا|مش|مو|ما|بدون|ممنوع)\\s+(?:تضغط|تضغطي|تدوس|تدوسي|تنقر|تنقري|تكبس|تكبسي|تفتح|تفتحي|تشغل|تشغلي|تبحث|تبحثي|تدور|تدوري|تنزل|تنزلي|تطلع|تطلعي|تمرر|تمرري|تسحب|تسحبي|تكتب|تكتبي|ترسل|ترسلي|تحذف|تحذفي|تثبت|تثبتي|تحدث|تحدثي|تقفل|تقفلي|ترجع|ترجعي|تسوي|تعمل|تروح|تروحي)", RegexOption.IGNORE_CASE).containsMatchIn(p)) {
+            return true
+        }
+        if (Regex("^(?:do\\s+not|don't|dont|never)\\s+(?:tap|click|press|open|launch|search|scroll|swipe|type|send|delete|install|update|lock)", RegexOption.IGNORE_CASE).containsMatchIn(trimmed)) {
+            return true
+        }
+        val hasQuestion = trimmed.contains('؟') || trimmed.contains('?') ||
+            Regex("^(?:ما\\s+هو|ما\\s+هي|ماذا|وش\\b|ايش|ليش|لماذا|كيف|هل\\s+|اشرح|وضح|what\\s+is|why\\s+|how\\s+|explain\\s+)", RegexOption.IGNORE_CASE).containsMatchIn(p)
+        val hasImperative = Regex("(?:^|\\s)(?:اضغط|اضغطي|دوس|دوسي|انقر|انقري|اكبس|اكبسي|افتح|افتحي|شغل|شغلي|انزل|انزلي|اطلع|اطلعي|مرر|مرري|اسحب|اسحبي|اكتب|اكتبي|ارجع|ارجعي|اقفل|اقفلي|tap|click|press|open|launch|scroll|swipe|type)(?:\\s|$)", RegexOption.IGNORE_CASE).containsMatchIn(p)
+        return hasQuestion && !hasImperative
+    }
+
+    private fun splitExplicitClauses(rawPrompt: String): List<String> {
+        val clean = rawPrompt.trim()
+        if (clean.isEmpty()) return emptyList()
+        val parts = clean
+            .split(Regex("\\s+(?:ثم|وبعدين|وبعدها|بعد\\s+ذلك|بعدين|بعدها|then|and\\s+then|after\\s+that)\\s+", RegexOption.IGNORE_CASE))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        if (parts.size > 1) return parts
+
+        val waParts = clean
+            .split(Regex("\\s+و(?=(?:اضغط|اضغطي|دوس|دوسي|انقر|انقري|اكبس|اكبسي|اكتب|اكتبي|افتح|افتحي|شغل|شغلي|انزل|انزلي|اطلع|اطلعي|مرر|مرري|اسحب|اسحبي|ارجع|ارجعي|اقفل|اقفلي)\\b)", RegexOption.IGNORE_CASE))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        return if (waParts.size > 1) waParts else listOf(clean)
+    }
+
+    private fun compileLocalLiteralPlan(
+        message: String,
+        screenMap: JSONObject,
+        installedApps: JSONArray
+    ): LocalCompileResult {
+        if (isNonActionOrNegated(message)) {
+            return LocalCompileResult("no_op", "حاضر، لم أنفّذ أي إجراء.", JSONObject().put("op", "NO_OP"), emptyList())
+        }
+        val clauses = splitExplicitClauses(message)
+        if (clauses.isEmpty()) {
+            return LocalCompileResult("no_op", "أرسل أمراً واضحاً لتنفيذه.", JSONObject().put("op", "NO_OP"), emptyList())
+        }
+        val first = compileSingleLocalClause(clauses[0], screenMap, installedApps)
+        return if (first.status == "ready") {
+            first.copy(remainingClauses = clauses.drop(1))
+        } else {
+            first
+        }
+    }
+
+    private fun compileSingleLocalClause(
+        clause: String,
+        screenMap: JSONObject,
+        installedApps: JSONArray
+    ): LocalCompileResult {
+        val trimmed = clause.trim()
+        val p = normalizeText(trimmed)
+        if (isNonActionOrNegated(trimmed)) {
+            return LocalCompileResult("no_op", "حاضر، لم أنفّذ أي إجراء.", JSONObject().put("op", "NO_OP"), emptyList())
+        }
+
+        // 1. Exact system actions
+        val sysAction = when {
+            Regex("^(?:رجوع|ارجع|ارجعي|للخلف|back|go\\s+back)$", RegexOption.IGNORE_CASE).matches(p) -> "back" to "أنفّذ الرجوع للخلف."
+            Regex("^(?:الرئيسيه|الشاشه\\s+الرئيسيه|الهوم|home|go\\s+home)$", RegexOption.IGNORE_CASE).matches(p) -> "home" to "أنتقل إلى الشاشة الرئيسية."
+            Regex("^(?:التطبيقات\\s+المفتوحه|الحديثه|المهام|recents)$", RegexOption.IGNORE_CASE).matches(p) -> "recents" to "أفتح التطبيقات المفتوحة."
+            Regex("^(?:اقفل|اقفلي|قفل)\\s+(?:ال)?شاشه$|^lock\\s+screen$", RegexOption.IGNORE_CASE).matches(p) -> "lock" to "أقفل الشاشة الآن."
+            Regex("^(?:(?:افتح|افتحي|open)\\s+)?(?:ال)?(?:اعدادات|ضبط|settings)$", RegexOption.IGNORE_CASE).matches(p) -> "settings" to "أفتح الإعدادات."
+            Regex("^(?:(?:افتح|افتحي|open)\\s+)?(?:الضبط\\s+السريع|الاختصارات|quick\\s+settings)$", RegexOption.IGNORE_CASE).matches(p) -> "quick_settings" to "أفتح الضبط السريع."
+            Regex("^(?:(?:افتح|افتحي|open)\\s+)?(?:درج\\s+التطبيقات|قائمه\\s+التطبيقات|كل\\s+التطبيقات|app\\s+drawer|all\\s+apps)$", RegexOption.IGNORE_CASE).matches(p) -> "app_drawer" to "أفتح قائمة التطبيقات."
+            else -> null
+        }
+        if (sysAction != null) {
+            return LocalCompileResult(
+                "ready",
+                sysAction.second,
+                JSONObject().put("op", "SYSTEM_ACTION").put("name", sysAction.first),
+                emptyList()
+            )
+        }
+
+        // 2. Single scroll commands
+        val scrollDir = when {
+            Regex("^(?:(?:انزل|انزلي|مرر|مرري|اسحب|اسحبي)\\s*(?:لي\\s*)?(?:للاسفل|الاسفل|اسفل|لتحت|تحت)|scroll\\s*down|تحت|للاسفل)$", RegexOption.IGNORE_CASE).matches(p) -> "down" to "أمرر للأسفل مرة واحدة."
+            Regex("^(?:(?:اطلع|اطلعي|مرر|مرري|اسحب|اسحبي)\\s*(?:لي\\s*)?(?:للاعلى|الاعلى|اعلى|لفوق|فوق)|scroll\\s*up|فوق|للاعلى)$", RegexOption.IGNORE_CASE).matches(p) -> "up" to "أمرر للأعلى مرة واحدة."
+            Regex("^(?:(?:مرر|مرري|اسحب|اسحبي|روح|روحي)\\s*(?:لي\\s*)?(?:لليمين|اليمين|يمين)|scroll\\s*right|لليمين|يمين)$", RegexOption.IGNORE_CASE).matches(p) -> "right" to "أمرر لليمين مرة واحدة."
+            Regex("^(?:(?:مرر|مرري|اسحب|اسحبي|روح|روحي)\\s*(?:لي\\s*)?(?:لليسار|اليسار|يسار)|scroll\\s*left|لليسار|يسار)$", RegexOption.IGNORE_CASE).matches(p) -> "left" to "أمرر لليسار مرة واحدة."
+            else -> null
+        }
+        if (scrollDir != null) {
+            return LocalCompileResult(
+                "ready",
+                scrollDir.second,
+                JSONObject().put("op", "SCROLL_DIR").put("direction", scrollDir.first),
+                emptyList()
+            )
+        }
+
+        val elements = screenMap.optJSONArray("elements") ?: JSONArray()
+
+        // 3. Explicit text input: "اكتب <text>"
+        val typeMatch = Regex("^(?:اكتب|اكتبي|type)\\s+(.+)$", RegexOption.IGNORE_CASE).find(trimmed)
+        if (typeMatch != null) {
+            val exactText = typeMatch.groupValues[1].trim()
+            val editables = ArrayList<JSONObject>()
+            for (i in 0 until elements.length()) {
+                val e = elements.getJSONObject(i)
+                if (e.optBoolean("editable", false) && e.optBoolean("enabled", true)) {
+                    editables.add(e)
+                }
+            }
+            if (editables.isEmpty()) {
+                return LocalCompileResult("not_found", "لا يوجد حقل كتابة ظاهر حالياً — لم أنفّذ شيئاً.", null, emptyList())
+            }
+            val focused = editables.firstOrNull { it.optBoolean("focused", false) }
+            if (focused != null || editables.size == 1) {
+                val target = focused ?: editables[0]
+                val tid = target.optString("id")
+                return LocalCompileResult(
+                    "ready",
+                    "أكتب «${exactText.take(40)}».",
+                    JSONObject().put("op", "SET_TEXT").put("targetId", tid).put("text", exactText),
+                    emptyList()
+                )
+            }
+            val names = editables.take(4).joinToString("، ") { it.optString("label").take(22) }
+            return LocalCompileResult("ambiguous", "يوجد أكثر من حقل كتابة ($names) — حدد الحقل المطلوب.", null, emptyList())
+        }
+
+        // 4. Explicit long press
+        val longPressMatch = Regex("^(?:اضغط|اضغطي|دوس|دوسي|انقر|انقري)\\s+(?:ضغطا?\\s+)?(?:مطولا?|طويلا?|مطوّلا?)\\s+(?:على|علي)?\\s*(.+)$|^long\\s+press\\s+(?:on\\s+)?(.+)$", RegexOption.IGNORE_CASE).find(trimmed)
+        if (longPressMatch != null) {
+            val targetLabel = longPressMatch.groupValues[1].ifEmpty { longPressMatch.groupValues[2] }.trim()
+            return resolveElementPress(targetLabel, elements, longPress = true)
+        }
+
+        // 5. Explicit press
+        val pressMatch = Regex("^(?:اضغط|اضغطي|دوس|دوسي|انقر|انقري|اكبس|اكبسي|كليك|tap|click|press)(?:\\s+(?:على|علي|on))?\\s+(.+)$", RegexOption.IGNORE_CASE).find(trimmed)
+        if (pressMatch != null) {
+            val targetLabel = pressMatch.groupValues[1].trim()
+            return resolveElementPress(targetLabel, elements, longPress = false)
+        }
+
+        // 6. Explicit app launch (or on-screen element with exact label)
+        val openMatch = Regex("^(?:افتح|افتحي|شغل|شغلي|open|launch)(?:\\s+(?:لي|تطبيق|برنامج|لعبه))?\\s+(.+)$", RegexOption.IGNORE_CASE).find(trimmed)
+        if (openMatch != null) {
+            val targetName = openMatch.groupValues[1].trim()
+            val appMatches = findMatchingApps(targetName, installedApps)
+            if (appMatches.size == 1) {
+                val app = appMatches[0]
+                val pkg = app.optString("packageName")
+                val lbl = app.optString("label").ifEmpty { pkg }
+                return LocalCompileResult(
+                    "ready",
+                    "أفتح «$lbl».",
+                    JSONObject().put("op", "OPEN_APP").put("packageName", pkg).put("label", lbl),
+                    emptyList()
+                )
+            }
+            if (appMatches.size > 1) {
+                val names = appMatches.take(4).joinToString("، ") { it.optString("label") }
+                return LocalCompileResult("ambiguous", "وجدت أكثر من تطبيق مطابق ($names) — حدد الاسم الدقيق.", null, emptyList())
+            }
+            val nodeRes = resolveElementPress(targetName, elements, longPress = false)
+            if (nodeRes.status == "ready" || nodeRes.status == "ambiguous") {
+                return nodeRes
+            }
+            return LocalCompileResult("not_found", "لم أجد تطبيقاً أو عنصراً باسم «$targetName» — لم أنفّذ بديلاً.", null, emptyList())
+        }
+
+        return LocalCompileResult("needs_ai_plan", "", null, emptyList())
+    }
+
+    private fun resolveElementPress(
+        targetRaw: String,
+        elements: JSONArray,
+        longPress: Boolean
+    ): LocalCompileResult {
+        val cleanTarget = normalizeText(targetRaw)
+        val bareTarget = normalizeText(stripLeadingDefinite(targetRaw))
+        if (cleanTarget.isEmpty() && bareTarget.isEmpty()) {
+            return LocalCompileResult("not_found", "حدد اسم العنصر المطلوب.", null, emptyList())
+        }
+
+        val hits = ArrayList<JSONObject>()
+        val partialHits = ArrayList<JSONObject>()
+        for (i in 0 until elements.length()) {
+            val e = elements.getJSONObject(i)
+            if (!e.optBoolean("enabled", true)) continue
+            val labels = listOf(e.optString("label"), e.optString("text"), e.optString("desc"), e.optString("hint"))
+                .map { normalizeText(it) }
+                .filter { it.isNotEmpty() }
+            if (labels.any { it == cleanTarget || it == bareTarget || normalizeText(stripLeadingDefinite(it)) == bareTarget }) {
+                hits.add(e)
+            } else if (bareTarget.length >= 2 && labels.any { it.contains(bareTarget) }) {
+                partialHits.add(e)
+            }
+        }
+
+        val chosenPool = if (hits.isNotEmpty()) hits else partialHits
+        if (chosenPool.isEmpty()) {
+            return LocalCompileResult("not_found", "لم أجد «$targetRaw» على الشاشة الحالية — لم أضغط شيئاً.", null, emptyList())
+        }
+
+        val clickablePool = chosenPool.filter {
+            it.optBoolean("clickable", false) ||
+                it.optBoolean("editable", false) ||
+                it.optString("kind") in listOf("button", "tab", "switch")
+        }
+        val finalPool = if (clickablePool.isNotEmpty()) clickablePool else chosenPool
+
+        if (finalPool.size > 1) {
+            val names = finalPool.take(4).joinToString("، ") { it.optString("label").take(24) }
+            return LocalCompileResult("ambiguous", "يوجد أكثر من عنصر مطابق لـ «$targetRaw» ($names) — حدد الاسم بدقة.", null, emptyList())
+        }
+
+        val target = finalPool[0]
+        val tid = target.optString("id")
+        val lbl = target.optString("label")
+        val op = if (longPress) "LONG_PRESS_NODE" else "PRESS_NODE"
+        val reply = if (longPress) "أضغط مطولاً على «$lbl»." else "أضغط على «$lbl»."
+        return LocalCompileResult(
+            "ready",
+            reply,
+            JSONObject().put("op", op).put("targetId", tid).put("label", lbl),
+            emptyList()
+        )
+    }
+
+    private fun findMatchingApps(targetRaw: String, installedApps: JSONArray): List<JSONObject> {
+        val q = normalizeText(stripLeadingDefinite(targetRaw))
+        val qFull = normalizeText(targetRaw)
+        if (q.isEmpty() && qFull.isEmpty()) return emptyList()
+
+        val exact = ArrayList<JSONObject>()
+        val partial = ArrayList<JSONObject>()
+        for (i in 0 until installedApps.length()) {
+            val a = installedApps.getJSONObject(i)
+            val pkg = a.optString("packageName").lowercase(Locale.ROOT)
+            val ln = normalizeText(a.optString("label"))
+            val lnBare = normalizeText(stripLeadingDefinite(a.optString("label")))
+            if (ln == qFull || ln == q || lnBare == q || pkg == qFull) {
+                exact.add(a)
+            } else if (q.length >= 3 && (ln.contains(q) || pkg.contains(q))) {
+                partial.add(a)
+            }
+        }
+        if (exact.isNotEmpty()) return exact
+
+        val aliasKey = APP_ALIASES.entries.firstOrNull { (_, words) ->
+            words.any { it == qFull || it == q }
+        }?.key
+        if (aliasKey != null) {
+            val aliasHits = ArrayList<JSONObject>()
+            for (i in 0 until installedApps.length()) {
+                val a = installedApps.getJSONObject(i)
+                if (a.optString("packageName").lowercase(Locale.ROOT).contains(aliasKey)) {
+                    aliasHits.add(a)
+                }
+            }
+            if (aliasHits.isNotEmpty()) return aliasHits
+        }
+
+        return partial
     }
 
     private fun collectInstalledAppsJson(): JSONArray {
@@ -666,31 +984,34 @@ class NawaOverlayService : Service() {
                     info.packageName.contains("maps", true)
                 if (!isUserOrUseful) continue
                 arr.put(JSONObject().put("label", label.take(60)).put("packageName", info.packageName))
-                if (arr.length() >= 110) break
+                if (arr.length() >= 120) break
             }
         } catch (_: Throwable) {}
         return arr
     }
 
-    private fun postJson(urlStr: String, payload: JSONObject): String? {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 8000
-            readTimeout = 20000
-            requestMethod = "POST"
-            doOutput = true
-            setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-        }
+    private fun postJsonWithStatus(urlStr: String, payload: JSONObject): HttpReply {
+        var conn: HttpURLConnection? = null
         return try {
+            conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 8000
+                readTimeout = 20000
+                instanceFollowRedirects = true
+                requestMethod = "POST"
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+            }
             OutputStreamWriter(conn.outputStream, Charsets.UTF_8).use {
                 it.write(payload.toString())
             }
-            if (conn.responseCode in 200..299) {
-                conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            } else {
-                null
-            }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+            HttpReply(code, body, null)
+        } catch (t: Throwable) {
+            HttpReply(0, null, t.message)
         } finally {
-            conn.disconnect()
+            conn?.disconnect()
         }
     }
 
@@ -699,7 +1020,7 @@ class NawaOverlayService : Service() {
         mainHandler.post {
             stopBtnView?.isEnabled = busy
             sendBtnView?.isEnabled = !busy
-            subtitleTextView?.text = if (busy) "جاري تنفيذ أمرك الحرفي..." else "خريطة العناصر · تنفيذ حرفي فقط"
+            subtitleTextView?.text = if (busy) "جاري تنفيذ أمرك الحرفي..." else "تنفيذ حرفي فقط"
         }
     }
 
@@ -730,5 +1051,30 @@ class NawaOverlayService : Service() {
         } catch (_: Throwable) {}
         worker.shutdownNow()
         super.onDestroy()
+    }
+
+    companion object {
+        private val APP_ALIASES: Map<String, List<String>> = mapOf(
+            "youtube" to listOf("يوتيوب", "اليوتيوب", "youtube", "yt"),
+            "whatsapp" to listOf("واتساب", "الواتساب", "واتس", "whatsapp"),
+            "telegram" to listOf("تيليجرام", "تليجرام", "تلجرام", "التليجرام", "telegram"),
+            "instagram" to listOf("انستقرام", "انستغرام", "انستا", "instagram"),
+            "tiktok" to listOf("تيك توك", "تيكتوك", "tiktok"),
+            "facebook" to listOf("فيسبوك", "فيس بوك", "facebook"),
+            "snapchat" to listOf("سناب", "سناب شات", "snapchat"),
+            "twitter" to listOf("تويتر", "اكس", "twitter", "x"),
+            "discord" to listOf("ديسكورد", "discord"),
+            "spotify" to listOf("سبوتيفاي", "spotify"),
+            "netflix" to listOf("نتفلكس", "netflix"),
+            "vending" to listOf("متجر بلاي", "بلاي ستور", "بلاي سطور", "جوجل بلاي", "play store"),
+            "chrome" to listOf("كروم", "جوجل كروم", "chrome"),
+            "maps" to listOf("خرائط", "خرائط جوجل", "maps"),
+            "gmail" to listOf("جيميل", "gmail"),
+            "capcut" to listOf("كاب كات", "كابكات", "capcut"),
+            "github" to listOf("جيت هب", "جيتهب", "github"),
+            "pubg" to listOf("ببجي", "pubg"),
+            "roblox" to listOf("روبلوكس", "roblox"),
+            "minecraft" to listOf("ماين كرافت", "ماينكرافت", "minecraft")
+        )
     }
 }

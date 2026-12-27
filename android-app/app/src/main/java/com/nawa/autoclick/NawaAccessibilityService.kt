@@ -169,32 +169,6 @@ class NawaAccessibilityService : AccessibilityService() {
     }
 
     /**
-     * Produces a short Arabic preview of the currently indexed Screen-Map elements.
-     */
-    fun formatScreenMapPreview(maxItems: Int = 18): String {
-        val map = buildScreenMapJson()
-        val appName = map.optString("appLabel").ifEmpty { map.optString("appPackage").ifEmpty { "الشاشة الحالية" } }
-        val elems = map.optJSONArray("elements") ?: JSONArray()
-        if (elems.length() == 0) {
-            return "لا توجد عناصر مقروءة حالياً في «$appName»."
-        }
-        val sb = StringBuilder("خريطة «$appName» (${elems.length()} عنصر):\n")
-        val limit = elems.length().coerceAtMost(maxItems)
-        for (i in 0 until limit) {
-            val e = elems.getJSONObject(i)
-            val id = e.optString("id")
-            val kind = e.optString("kind")
-            val label = e.optString("label").take(42)
-            sb.append(id).append(" [").append(kind).append("] ").append(label)
-            if (i < limit - 1) sb.append("\n")
-        }
-        if (elems.length() > limit) {
-            sb.append("\n... و").append(elems.length() - limit).append(" عنصر إضافي")
-        }
-        return sb.toString()
-    }
-
-    /**
      * System 2: Executes a single validated semantic plan step using native Accessibility actions only.
      * Zero coordinates, zero synthetic touch gestures, zero automatic follow-up steps.
      */

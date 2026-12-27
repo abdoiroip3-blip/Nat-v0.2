@@ -49,6 +49,11 @@ test('buildAndroidApkProjectFiles generates complete Kotlin AccessibilityService
   assert.ok(overlay.content.includes('/api/skydive/command'));
   assert.ok(overlay.content.includes('buildScreenMapJson'));
   assert.ok(overlay.content.includes('executeSemanticPlanStep'));
+  assert.ok(overlay.content.includes('compileLocalLiteralPlan'));
+  assert.ok(overlay.content.includes('setSingleLine(true)'));
+  assert.ok(!overlay.content.includes('singleLine = true'));
+  assert.ok(!overlay.content.includes('previewScreenMap'));
+  assert.ok(!overlay.content.includes('📋'));
   assert.ok(!overlay.content.includes('NawaLiveScreenCapture'));
   assert.ok(!overlay.content.includes('NawaVisualCursor'));
   assert.ok(!overlay.content.includes('ScreenCapturePermissionActivity'));
