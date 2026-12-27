@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">نواة</string>
-    <string name="accessibility_service_label">نواة — تحكم ذاتي</string>
-    <string name="accessibility_service_description">يسمح لنواة بقراءة عناصر الشاشة وتنفيذ الضغط والتمرير والكتابة والتنقل في التطبيقات الخارجية تلقائياً عند طلبك فقط، دون الحاجة إلى Termux أو ADB أو Shizuku.</string>
-    <string name="enable_accessibility_title">تفعيل صلاحية نواة لمرة واحدة</string>
-    <string name="enable_accessibility_body">لتتمكن نواة من تحديث أو تثبيت أو إلغاء تثبيت التطبيقات والتحكم بالتطبيقات والألعاب الخارجية بنفسها، فعّل خيار «نواة — تحكم ذاتي» مرة واحدة فقط في إعدادات تسهيل الاستخدام.</string>
+    <string name="accessibility_service_label">نواة — خريطة العناصر</string>
+    <string name="accessibility_service_description">يسمح لنواة بقراءة خريطة عناصر الشاشة النصية وتنفيذ الأوامر الحرفية عبر أفعال إمكانية الوصول فقط عند طلبك المباشر، بدون تصوير الشاشة وبدون لمس عشوائي.</string>
+    <string name="enable_accessibility_title">تفعيل خريطة العناصر لمرة واحدة</string>
+    <string name="enable_accessibility_body">لتتمكن نواة في سكاي دايف من قراءة أسماء الأزرار والحقول وتنفيذ أمرك الحرفي فقط (بدون تصوير الشاشة)، فعّل خيار «نواة — خريطة العناصر» في إعدادات تسهيل الاستخدام.</string>
     <string name="open_accessibility_settings">فتح الإعدادات لتفعيلها</string>
     <string name="continue_to_nawa">المتابعة إلى نواة الآن</string>
     <string name="ime_service_label">لوحة مفاتيح نواة</string>

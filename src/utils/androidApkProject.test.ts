@@ -16,10 +16,7 @@ test('buildAndroidApkProjectFiles generates complete Kotlin AccessibilityService
     'app/src/main/java/com/nawa/autoclick/BridgeConfig.kt',
     'app/src/main/java/com/nawa/autoclick/NawaAccessibilityService.kt',
     'app/src/main/java/com/nawa/autoclick/NawaOverlayService.kt',
-    'app/src/main/java/com/nawa/autoclick/NawaLiveScreenCapture.kt',
     'app/src/main/java/com/nawa/autoclick/NawaInputMethodService.kt',
-    'app/src/main/java/com/nawa/autoclick/NawaVisualCursor.kt',
-    'app/src/main/java/com/nawa/autoclick/ScreenCapturePermissionActivity.kt',
     'app/src/main/java/com/nawa/autoclick/MainActivity.kt',
     '.github/workflows/build-apk.yml',
     'README.md',
@@ -27,19 +24,34 @@ test('buildAndroidApkProjectFiles generates complete Kotlin AccessibilityService
     assert.ok(paths.has(required), `Missing required project file: ${required}`);
   }
 
+  for (const removed of [
+    'app/src/main/java/com/nawa/autoclick/NawaLiveScreenCapture.kt',
+    'app/src/main/java/com/nawa/autoclick/ScreenCapturePermissionActivity.kt',
+    'app/src/main/java/com/nawa/autoclick/NawaVisualCursor.kt',
+  ]) {
+    assert.ok(!paths.has(removed), `Old vision/cursor file must be removed: ${removed}`);
+  }
+
   const manifest = files.find((f) => f.path.endsWith('AndroidManifest.xml'))!;
   assert.ok(manifest.content.includes('SYSTEM_ALERT_WINDOW'));
-  assert.ok(manifest.content.includes('FOREGROUND_SERVICE_MEDIA_PROJECTION'));
-  assert.ok(manifest.content.includes('ScreenCapturePermissionActivity'));
   assert.ok(manifest.content.includes('NawaOverlayService'));
+  assert.ok(!manifest.content.includes('FOREGROUND_SERVICE_MEDIA_PROJECTION'));
+  assert.ok(!manifest.content.includes('ScreenCapturePermissionActivity'));
+  assert.ok(!manifest.content.includes('mediaProjection'));
+
+  const a11yCfg = files.find((f) => f.path.endsWith('nawa_accessibility_config.xml'))!;
+  assert.ok(a11yCfg.content.includes('canRetrieveWindowContent="true"'));
+  assert.ok(!a11yCfg.content.includes('canTakeScreenshot'));
+  assert.ok(!a11yCfg.content.includes('canPerformGestures'));
 
   const overlay = files.find((f) => f.path.endsWith('NawaOverlayService.kt'))!;
   assert.ok(overlay.content.includes('TYPE_APPLICATION_OVERLAY'));
-  assert.ok(overlay.content.includes('/api/chat'));
-  assert.ok(overlay.content.includes('executedSuccessSignatures'));
-  assert.ok(overlay.content.includes('consecutiveFailures'));
-  assert.ok(overlay.content.includes('stepNeedsSearchSubmit'));
-  assert.ok(overlay.content.includes('val maxSteps = if (multiStepHint) 10 else 3'));
+  assert.ok(overlay.content.includes('/api/skydive/command'));
+  assert.ok(overlay.content.includes('buildScreenMapJson'));
+  assert.ok(overlay.content.includes('executeSemanticPlanStep'));
+  assert.ok(!overlay.content.includes('NawaLiveScreenCapture'));
+  assert.ok(!overlay.content.includes('NawaVisualCursor'));
+  assert.ok(!overlay.content.includes('ScreenCapturePermissionActivity'));
 
   const mainActivity = files.find((f) => f.path.endsWith('MainActivity.kt'))!;
   assert.ok(mainActivity.content.includes('import android.os.Build'));
@@ -60,9 +72,13 @@ test('buildAndroidApkProjectFiles generates complete Kotlin AccessibilityService
   assert.ok(!config.content.includes('/some/path'));
 
   const service = files.find((f) => f.path.endsWith('NawaAccessibilityService.kt'))!;
-  for (const action of ['tap_text', 'scroll_down', 'scroll_up', 'uninstall', 'app_info', 'screenshot', 'ACTION_SET_TEXT']) {
-    assert.ok(service.content.includes(action), `Service missing ${action}`);
+  for (const token of ['buildScreenMapJson', 'executeSemanticPlanStep', 'PRESS_NODE', 'LONG_PRESS_NODE', 'SET_TEXT', 'SCROLL_DIR', 'OPEN_APP', 'SYSTEM_ACTION', 'ACTION_SET_TEXT']) {
+    assert.ok(service.content.includes(token), `Service missing ${token}`);
   }
+  assert.ok(!service.content.includes('dispatchGesture'));
+  assert.ok(!service.content.includes('takeScreenshot'));
+  assert.ok(!service.content.includes('NawaVisualCursor'));
+  assert.ok(!service.content.includes('NawaLiveScreenCapture'));
 
   const badUrlFiles = buildAndroidApkProjectFiles('javascript:alert(1)');
   const badConfig = badUrlFiles.find((f) => f.path.endsWith('BridgeConfig.kt'))!;

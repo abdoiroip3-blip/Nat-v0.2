@@ -122,6 +122,14 @@ import {
   type ExecutedAndroidAction,
 } from './server/skydiveSmartStop.ts';
 import {
+  compileLiteralSkydivePlan,
+  formatScreenMapForPlanner,
+  sanitizeInstalledApps,
+  sanitizeScreenMap,
+  validateSkydivePlan,
+  type ScreenMap,
+} from './server/skydiveCommandEngine.ts';
+import {
   applyServerDynamicWidgetCommands,
   applyServerUiDomCommands,
   loadSavedAppUiState,
@@ -3963,82 +3971,37 @@ async function createApp() {
     };
     res.on('close', onClose);
 
-    const normalizeArText = (value: string): string =>
-      value
-        .toLowerCase()
-        .replace(/[أإآ]/g, 'ا')
-        .replace(/ة/g, 'ه')
-        .replace(/ى/g, 'ي')
-        .replace(/[\u064B-\u0652]/g, '')
-        .replace(/[^\p{L}\p{N}\s]+/gu, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
-
-    const sanitizeSkydiveReply = (raw: string, hasActions: boolean): string => {
-      const cleaned = String(raw || '')
-        .replace(/\[\[SKYDIVE_CONTINUE\]\]/gi, '')
-        .replace(/\[\[SPLIT_MSG\]\]/gi, ' ')
-        .replace(/```[\s\S]*?```/g, '')
-        .replace(/`[^`]*`/g, '')
-        .replace(/https?:\/\/\S+/gi, '')
-        .replace(/\{[\s\S]{24,}\}/g, '')
-        .replace(/[*#_~>]+/g, '')
-        .replace(/\s+/g, ' ')
-        .trim();
-      if (!cleaned) {
-        return hasActions ? 'نفّذت المطلوب على الشاشة.' : 'قولي لي وش أضغط أو أفتح على الشاشة.';
-      }
-      return cleaned.slice(0, 140);
-    };
-
     try {
-      const aiClient = getGeminiClient();
       const {
         message = '',
-        liveFrame = null,
-        skydiveStep = 1,
-        skydiveMaxSteps = 1,
-        skydivePreviousActions = [],
-        skydiveSteerNote = '',
+        screenMap = null,
+        screenSnapshot = null,
         installedApps = [],
         hasAccessibility = false,
-        screenSnapshot = null,
       } = (req.body || {}) as {
         message?: string;
-        liveFrame?: { data?: string; mimeType?: string; sourceLabel?: string } | null;
-        skydiveStep?: number;
-        skydiveMaxSteps?: number;
-        skydivePreviousActions?: string[];
-        skydiveSteerNote?: string;
-        installedApps?: Array<{ label?: string; packageName?: string }>;
-        hasAccessibility?: boolean;
+        screenMap?: unknown;
         screenSnapshot?: {
           appPackage?: string;
           appLabel?: string;
-          screenWidth?: number;
-          screenHeight?: number;
-          screenshotStatus?: string;
-          frameMode?: string;
           nodes?: Array<{
             text?: string;
             desc?: string;
+            hint?: string;
             resourceId?: string;
             className?: string;
             clickable?: boolean;
             longClickable?: boolean;
             editable?: boolean;
             scrollable?: boolean;
+            checked?: boolean;
             focused?: boolean;
-            order?: number;
+            enabled?: boolean;
             role?: string;
-            hint?: string;
-            centerX?: number;
-            centerY?: number;
-            xNorm?: number;
-            yNorm?: number;
-            bounds?: string;
           }>;
         } | null;
+        installedApps?: unknown;
+        hasAccessibility?: boolean;
       };
 
       const effectivePrompt = typeof message === 'string' ? message.trim() : '';
@@ -4047,641 +4010,136 @@ async function createApp() {
         return;
       }
 
-      const validLiveFrame =
-        liveFrame &&
-        typeof liveFrame.data === 'string' &&
-        liveFrame.data.length > 20
-          ? {
-              data: liveFrame.data,
-              mimeType:
-                typeof liveFrame.mimeType === 'string' && liveFrame.mimeType.startsWith('image/')
-                  ? liveFrame.mimeType
-                  : 'image/jpeg',
-              sourceLabel:
-                typeof liveFrame.sourceLabel === 'string' && liveFrame.sourceLabel.trim()
-                  ? liveFrame.sourceLabel.trim()
-                  : 'شاشة الهاتف المباشرة',
-            }
-          : null;
+      // System 1: Structured Screen-Map Index (zero screenshots, zero MediaProjection, zero coordinates)
+      let normalizedScreenMap: ScreenMap;
+      if (screenMap && typeof screenMap === 'object') {
+        normalizedScreenMap = sanitizeScreenMap(screenMap);
+      } else if (screenSnapshot && typeof screenSnapshot === 'object') {
+        const legacyNodes = Array.isArray(screenSnapshot.nodes) ? screenSnapshot.nodes : [];
+        normalizedScreenMap = sanitizeScreenMap({
+          appPackage: screenSnapshot.appPackage || '',
+          appLabel: screenSnapshot.appLabel || '',
+          elements: legacyNodes.map((n, idx) => ({
+            id: `E${idx + 1}`,
+            kind: n.editable
+              ? 'input'
+              : n.role === 'button' || n.clickable
+              ? 'button'
+              : 'text',
+            label: String(n.text || n.desc || n.hint || n.resourceId || n.className || '').trim(),
+            text: n.text,
+            desc: n.desc,
+            hint: n.hint,
+            resourceId: n.resourceId,
+            className: n.className,
+            clickable: n.clickable,
+            longClickable: n.longClickable,
+            editable: n.editable,
+            scrollable: n.scrollable,
+            checked: n.checked,
+            focused: n.focused,
+            enabled: n.enabled,
+          })),
+        });
+      } else {
+        normalizedScreenMap = sanitizeScreenMap({});
+      }
 
-      const normalizedPrompt = normalizeArText(effectivePrompt);
-      const exactSingleIntent = detectSingleSkydiveIntent(effectivePrompt);
-      const isGoalSingleStep = isSingleStepAndroidGoal(effectivePrompt) || exactSingleIntent !== null;
-      const numericSkydiveStep = Math.max(1, Math.floor(Number(skydiveStep) || 1));
-      const numericSkydiveMax = Math.max(1, Math.floor(Number(skydiveMaxSteps) || 1));
-      const prevActionLogStrings = Array.isArray(skydivePreviousActions)
-        ? skydivePreviousActions.filter((entry): entry is string => typeof entry === 'string')
-        : [];
-      const hasPendingSearchSubmit = prevActionLogStrings.some((s) => s.includes('BUT search/enter'));
+      const safeInstalledApps = sanitizeInstalledApps(installedApps);
 
-      const prevFailureEntries = prevActionLogStrings.filter((entry) =>
-        /(?:->\s*failed|text node not found|NOT ON CURRENT VISIBLE SCREEN)/i.test(entry)
-      );
-      const lastTwoPrevEntries = prevActionLogStrings.slice(-2);
-      const stoppedDueToRepeatedFailures =
-        prevFailureEntries.length >= 2 &&
-        lastTwoPrevEntries.length >= 2 &&
-        lastTwoPrevEntries.every((entry) =>
-          /(?:->\s*failed|text node not found|NOT ON CURRENT VISIBLE SCREEN)/i.test(entry)
+      // System 2 (Stage A): Deterministic Literal Command Compiler (zero AI call for clear commands)
+      const compiled = compileLiteralSkydivePlan({
+        message: effectivePrompt,
+        screenMap: normalizedScreenMap,
+        installedApps: safeInstalledApps,
+      });
+
+      if (compiled.status !== 'needs_ai_plan') {
+        const skydiveDone = compiled.remainingClauses.length === 0 || compiled.status !== 'ready';
+        console.log(
+          `[Skydive-v2-Literal] app=${normalizedScreenMap.appPackage || 'unknown'} elems=${normalizedScreenMap.elementCount} status=${compiled.status} steps=${compiled.plan.length} rem=${compiled.remainingClauses.length} a11y=${Boolean(hasAccessibility)}`
         );
-      if (stoppedDueToRepeatedFailures) {
-        const stopMsg = buildStopReasonSummaryAr('consecutive_failures');
-        res.json({ reply: stopMsg, replies: [stopMsg], skydiveDone: true, ...(exactSingleIntent ? { exactSingleIntent } : {}) });
+        res.json({
+          system: 'screen-map-plan-v2',
+          status: compiled.status,
+          reply: compiled.reply,
+          replies: [compiled.reply],
+          plan: compiled.plan,
+          remainingClauses: compiled.remainingClauses,
+          ...(compiled.candidates ? { candidates: compiled.candidates } : {}),
+          skydiveDone,
+        });
         return;
       }
 
-      const prevAlreadyFulfilledSingleIntent =
-        exactSingleIntent !== null &&
-        prevActionLogStrings.some((s) => {
-          if (!s.includes('-> ok') || s.includes('BUT search/enter')) return false;
-          const m = s.match(/step\s+\d+:\s*([a-z_]+)\(/i);
-          return m ? doesActionFulfillSingleIntent(exactSingleIntent, m[1]) : false;
-        });
-      if (prevAlreadyFulfilledSingleIntent && !hasPendingSearchSubmit) {
-        const doneMsg = buildStopReasonSummaryAr('single_shot_completed');
-        res.json({ reply: doneMsg, replies: [doneMsg], skydiveDone: true, ...(exactSingleIntent ? { exactSingleIntent } : {}) });
-        return;
-      }
+      // System 2 (Stage B): Text-Only Strict JSON Planner fallback (no screenshots, no coordinates, no tool-calling loop)
+      const aiClient = getGeminiClient();
+      const mapText = formatScreenMapForPlanner(normalizedScreenMap);
+      const appsList = safeInstalledApps
+        .slice(0, 80)
+        .map((a) => `${a.label}=${a.packageName}`)
+        .join(' | ');
 
-      const isNonActionOrNegated = isNegatedOrNonActionPrompt(effectivePrompt);
-
-      // Ironclad stay-on-screen firewall for Skydive
-      const skydiveExplicitlyLeavesApp =
-        !isNonActionOrNegated &&
-        /(?:افتحي|افتح|شغلي|شغل|ادخلي|ادخل|وديني|روح|روحي|انتقلي|انتقل|طلعي|طلع|وريني|ثبتي|ثبت|حملي|حمل|نزلي|نزل|حدثي|حدث|الغاء تثبيت|احذفي|احذف|الاعدادات|اعدادات|الضبط|درج التطبيقات|قائمه التطبيقات|الشاشه الرئيسيه|الرئيسيه|المتصفح|متصفح|كروم|فايرفوكس|الويب|موقع (?!هذا|هذه)|https?:\/\/|\b(?:open|launch|switch|install|uninstall|settings|browser|chrome|firefox|home screen)\b)/i.test(
-          normalizedPrompt
-        ) &&
-        !/(?:افتحي?|افتح|شغلي?|شغل)\s+(?:ال)?(?:ملف|فيديو|مقطع|صوره|قائمه|خيار|زر|تبويب|اعداد|رابط هذا|التعليقات|الوصف|اول|ثاني|ثالث)/i.test(
-          normalizedPrompt
-        ) &&
-        !/(?:في (?:ال)?شاشه الحاليه|هنا|علي الشاشه)/i.test(normalizedPrompt);
-      const skydiveHasLaunchVerb =
-        !isNonActionOrNegated &&
-        /(?:افتح|شغل|ادخل|وديني|روح|طلع|وريني|ثبت|حمل|نزل|حدث|الغي تثبيت|open|launch|switch)/i.test(
-          normalizedPrompt
-        );
-      const skydiveMentionsInstalledApp =
-        skydiveHasLaunchVerb &&
-        Array.isArray(installedApps) &&
-        installedApps.some((a) => {
-          if (!a) return false;
-          const lbl = normalizeArText(String(a.label || ''));
-          return lbl.length >= 2 && normalizedPrompt.includes(lbl);
-        });
-      const skydiveMentionsSpecificApp =
-        skydiveMentionsInstalledApp ||
-        (/(?:يوتيوب|youtube|واتساب|واتس|whatsapp|تيك توك|tiktok|انستقرام|انستا|instagram|تيليجرام|تليجرام|تلجرام|telegram|تويتر|twitter|فيسبوك|فيس|facebook|سناب|snapchat|ديسكورد|discord|متجر بلاي|بلاي ستور|بلاي سطور|play store|ببجي|pubg|روبلوكس|roblox|ماين كرافت|minecraft|فري فاير|كاب كات|capcut|جيت هب|github|كاميرا|معرض|استوديو|صور|ملفات|حاسبه|ساعه|منبه|هاتف|اتصال|رسائل|ملاحظات|خرائط|تقويم|طقس|جيميل|بريد|سبوتيفاي|نتفليكس|اعدادات|ضبط|كروم|متصفح)/i.test(
-          normalizedPrompt
-        ) &&
-          skydiveHasLaunchVerb);
-      const skydiveStayOnScreenOnly = !skydiveExplicitlyLeavesApp && !skydiveMentionsSpecificApp;
-
-      const snapNodesList = Array.isArray(screenSnapshot?.nodes) ? screenSnapshot.nodes : [];
-      const snapSw = Math.max(1, Number(screenSnapshot?.screenWidth || 0));
-      const snapSh = Math.max(1, Number(screenSnapshot?.screenHeight || 0));
-      const nodesTextBlock =
-        snapNodesList.length > 0
-          ? snapNodesList
-              .slice(0, 75)
-              .map((n, idx) => {
-                const ord = typeof n.order === 'number' ? n.order : idx + 1;
-                const xn = typeof n.xNorm === 'number' ? n.xNorm : snapSw > 1 ? Math.round((Number(n.centerX || 0) / snapSw) * 1000) : 0;
-                const yn = typeof n.yNorm === 'number' ? n.yNorm : snapSh > 1 ? Math.round((Number(n.centerY || 0) / snapSh) * 1000) : 0;
-                const flags = [n.editable ? 'editable' : '', n.clickable ? 'clickable' : '', n.longClickable ? 'long' : '', n.focused ? 'focused' : '', n.role || ''].filter(Boolean).join(',');
-                const lbl = [n.text, n.desc, n.hint ? `hint:${n.hint}` : '', n.resourceId].filter(Boolean).join(' | ').slice(0, 70);
-                return `  #${ord} (${xn},${yn}) [${flags || 'view'}] ${lbl || String(n.className || 'عنصر')}`;
-              })
-              .join('\n')
-          : '  (لا توجد عناصر إمكانية وصول واضحة — اعتمدي على البكسلات المرئية في الصورة مباشرة!)';
-
-      const appsSample =
-        !skydiveStayOnScreenOnly && Array.isArray(installedApps) && installedApps.length > 0
-          ? installedApps
-              .slice(0, 80)
-              .map((a) => `${String(a?.label || '').trim()}=${String(a?.packageName || '').trim()}`)
-              .filter((s) => !s.startsWith('='))
-              .join(' | ')
-          : '';
-
-      const smartStopRulesBlock = buildSkydiveSmartSystemRules(true);
-      const skydiveSystemInstruction = [
-        'أنتِ وكيلة تحكم مباشر في شاشة أندرويد فقط (وضع سكاي دايف المستقل تماماً عن المحادثة).',
-        'هويتك ومهمتك الوحيدة: قراءة الشاشة الحالية، وتنفيذ الأمر المطلوب على هاتف أندرويد عبر أداة android_autoclick بدقة بكسلية، ثم الرد بجملة عربية قصيرة واحدة فقط (أقل من 120 حرفاً).',
-        'قوانين عزل صارمة جداً (لا استثناءات):',
-        '- أنتِ لستِ شات البرمجة أو المساعد النصي! يُمنع منعاً باتاً كتابة أي سكربت أو كود أو HTML أو CSS أو JSON أو markdown أو معاينة أو محرر أوامر أو Overlord HUD أو اقتراحات جانبية أو روابط.',
-        '- إذا طلب المستخدم الضغط على "زر" أو "أيقونة" أو "عنصر" أو قال "أبغا زر..." أثناء وجوده على الشاشة، المقصود الضغط على الزر الموجود فعلاً على الشاشة — لا تصمّمي زراً أبداً!',
-        '- نفّذي ما طلبه المستخدم بالحرف الواحد فقط — لا شيء قبله ولا شيء بعده ولا أي فعل خارج ما قاله! يُمنع التمرير أو البحث أو الكتابة أو فتح تطبيق/متصفح أو الضغط على أي عنصر إضافي لم يطلبه المستخدم صراحةً.',
-        '- إذا كان الأمر منفياً (مثل «لا تضغط...» أو «لا تفتح...») أو سؤالاً معرفياً لا يطلب فعلاً، لا تستدعي android_autoclick إطلاقاً وأجيبي باختصار.',
-        'قوانين التصويب الدقيق (حاسمة لمنع الضغط فوق أو تحت أو بجانب الزر):',
-        '- الصورة المرفقة هي لقطة شاشة كاملة ونقية 100% بدون أي خطوط أو أرقام مرسومة عليها — اعتمدي عليها مباشرةً لتحديد الموقع البصري الحقيقي بدقة.',
-        '- قائمة screenSnapshot.nodes هي مرجع نصي لمراكز عناصر أندرويد (مع order #N والإحداثيات xNorm/yNorm). مرّري elementId: N فقط إذا كان نص العنصر في القائمة مطابقاً حرفياً للزر المطلوب!',
-        '- إذا لم يوجد عنصر مطابق حرفياً في القائمة (أيقونة، WebView، لعبة، فيديو، زر غير مُسمّى)، مرّري action: "tap" مع xNorm و yNorm (0..1000) في المركز البصري الحقيقي للزر/الأيقونة نفسه مع text يصف العنصر بدقة (ولا تخمّني أبداً وسط الشاشة أو زراً عشوائياً!).',
-        '- للبحث داخل التطبيق المفتوح (فقط إذا طلب المستخدم البحث صراحةً): إذا ظهر مربع كتابة أو أيقونة عدسة، استخدمي action: "search" بنص البحث أو اضغطي أولاً على أيقونة العدسة.',
-        '- عند وجود أكثر من خطوة صريحة (مثل "افتح يوتيوب ثم ابحث...") نفّذي الخطوة الحالية فقط وأضيفي [[SKYDIVE_CONTINUE]] فقط إذا بقيت خطوة صريحة أخرى لم تُنفَّذ بعد.',
-        smartStopRulesBlock,
-      ].join('\n');
-
-      const toolsDecl = skydiveStayOnScreenOnly ? nawaSkydiveInAppTools : nawaSkydiveTools;
-      const steerBlock = typeof skydiveSteerNote === 'string' && skydiveSteerNote.trim()
-        ? `\n[توجيه فوري جديد من المستخدم]: ${skydiveSteerNote.trim().slice(0, 260)}`
-        : '';
-      const prevLogBlock = prevActionLogStrings.length > 0
-        ? `\n[الخطوات التي نُفذت في نفس الأمر حتى الآن]:\n${prevActionLogStrings.slice(-6).map((s) => `- ${s}`).join('\n')}`
-        : '';
-      const screenSummaryText = [
-        `أمر المستخدم الحالي: "${effectivePrompt}"`,
-        `الخطوة الحالية: ${numericSkydiveStep} من ${numericSkydiveMax}`,
-        `التطبيق المفتوح الآن: ${String(screenSnapshot?.appLabel || screenSnapshot?.appPackage || 'الشاشة الحالية')} (${String(screenSnapshot?.appPackage || 'unknown')})`,
-        `حالة إمكانية الوصول: ${hasAccessibility ? 'مفعّلة' : 'غير مفعّلة'} | مصدر الصورة: ${String(screenSnapshot?.frameMode || 'unknown')}`,
-        `عناصر الشاشة الحالية:\n${nodesTextBlock}`,
-        appsSample ? `تطبيقات مثبتة متاحة عند طلب الفتح الصريح:\n${appsSample}` : '',
-        prevLogBlock,
-        steerBlock,
-        skydiveStayOnScreenOnly
-          ? 'ملاحظة: ابقي داخل الشاشة الحالية فقط — ممنوع فتح المتصفح أو أي تطبيق آخر.'
-          : 'ملاحظة: مسموح فتح التطبيق المطلوب صراحةً فقط.',
+      const plannerPrompt = [
+        'أنت محرّك تحويل أوامر حرفية إلى خطة JSON من خطوة واحدة فقط لنظام أندرويد.',
+        'ممنوع استخدام أي صور أو إحداثيات (x, y, xNorm, yNorm) أو إضافة أي خطوة لم يطلبها المستخدم صراحةً.',
+        'قوانين حاسمة:',
+        '- نفّذ ما طلبه المستخدم بالحرف الواحد فقط — خطوة واحدة كحد أقصى في "steps".',
+        '- إذا كان الأمر منفياً أو سؤالاً أو غير واضح أو غير موجود في خريطة العناصر أو التطبيقات المثبتة، أعد {"steps":[{"op":"NO_OP","reason":"سبب مختصر بالعربية"}]}.',
+        '- ممنوع التخمين أو اختيار عنصر مشابه أو الضغط على عنصر بديل.',
+        '- الصيغ المسموحة فقط في "steps":',
+        '  1) {"op":"PRESS_NODE","targetId":"E#"}',
+        '  2) {"op":"LONG_PRESS_NODE","targetId":"E#"}',
+        '  3) {"op":"SET_TEXT","targetId":"E#","text":"النص الحرفي"}',
+        '  4) {"op":"SCROLL_DIR","direction":"down"|"up"|"left"|"right"}',
+        '  5) {"op":"OPEN_APP","packageName":"pkg.from.list"}',
+        '  6) {"op":"SYSTEM_ACTION","name":"back"|"home"|"recents"|"lock"|"settings"|"quick_settings"|"app_drawer"}',
+        '  7) {"op":"NO_OP","reason":"..."}',
+        '',
+        `أمر المستخدم: "${effectivePrompt}"`,
+        '',
+        `خريطة العناصر الحالية:\n${mapText}`,
+        appsList ? `\nالتطبيقات المثبتة:\n${appsList}` : '',
+        '',
+        'أعد JSON فقط بالشكل: {"steps":[...]}',
       ]
         .filter(Boolean)
-        .join('\n\n');
+        .join('\n');
 
-      const userParts: Array<Record<string, unknown>> = [];
-      if (validLiveFrame) {
-        userParts.push({
-          inlineData: {
-            data: validLiveFrame.data,
-            mimeType: validLiveFrame.mimeType,
-          },
-        });
-      }
-      userParts.push({ text: screenSummaryText });
-
-      const mainResp = await generateWithRetry(
+      const plannerResp = await generateWithRetry(
         (model) =>
           aiClient.models.generateContent({
             model,
-            contents: [{ role: 'user', parts: userParts as any }],
-            config: {
-              systemInstruction: skydiveSystemInstruction,
-              tools: [{ functionDeclarations: toolsDecl }],
-              ...(validLiveFrame ? { mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH } : {}),
-              temperature: 0.05,
-            },
-          }),
-        { hasRichMedia: Boolean(validLiveFrame), signal: abortCtrl.signal }
-      );
-
-      let info = extractGeminiResponseInfo(mainResp);
-      let rawCalls = (mainResp.functionCalls || []).filter((c) => c?.name === 'android_autoclick');
-
-      // Pure action force-call if Gemini answered only in prose for an obvious literal screen command
-      const looksActionable =
-        !isNonActionOrNegated &&
-        /(?:افتح|شغل|وديني|روح|ادخل|قائمة|درج|متصفح|اعدادات|ضبط|رجوع|ارجع|انزل|اطلع|اضغط|دوس|انقر|اكبس|كليك|اختار|فعل|بدل|حول|داكن|فاتح|مطول|اكتب|ابحث|دور|فتش|اسحب|مرر|تحت|فوق|يمين|يسار|اقفل|شورت|ريلز|فيديو|مقطع|زر|اول|ثاني|ثالث|موافق|حفظ|نسخ|مسح|open|launch|tap|click|press|scroll|swipe|search|type|back|home)/i.test(
-          normalizedPrompt
-        );
-      if (rawCalls.length === 0 && looksActionable && !abortCtrl.signal.aborted) {
-        try {
-          const forcedResp = await generateWithRetry(
-            (model) =>
-              aiClient.models.generateContent({
-                model,
-                contents: [
-                  {
-                    role: 'user',
-                    parts: [
-                      ...(validLiveFrame
-                        ? [{ inlineData: { data: validLiveFrame.data, mimeType: validLiveFrame.mimeType } }]
-                        : []),
-                      {
-                        text: `${screenSummaryText}\n\nنفّذي الأمر الآن باستدعاء أداة android_autoclick مباشرةً (عنصر واحد فقط للطلب البسيط).`,
-                      },
-                    ] as any,
-                  },
-                ],
-                config: {
-                  systemInstruction: skydiveSystemInstruction,
-                  tools: [{ functionDeclarations: toolsDecl }],
-                  toolConfig: {
-                    functionCallingConfig: {
-                      mode: FunctionCallingConfigMode.ANY,
-                      allowedFunctionNames: ['android_autoclick'],
-                    },
-                  },
-                  ...(validLiveFrame ? { mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH } : {}),
-                  temperature: 0.0,
-                },
-              }),
-            { hasRichMedia: Boolean(validLiveFrame), signal: abortCtrl.signal, maxAttempts: 1 }
-          );
-          const forcedCalls = (forcedResp.functionCalls || []).filter((c) => c?.name === 'android_autoclick');
-          if (forcedCalls.length > 0) {
-            rawCalls = forcedCalls;
-            const forcedInfo = extractGeminiResponseInfo(forcedResp);
-            if (forcedInfo.text) info = forcedInfo;
-          }
-        } catch {
-          // Proceed safely to visual locator fallback below
-        }
-      }
-
-      const SKYDIVE_APP_LEAVING_ACTIONS = new Set([
-        'open_browser',
-        'open_url',
-        'launch',
-        'launch_app',
-        'open_app_drawer',
-        'open_settings',
-        'quick_settings',
-        'lock_screen',
-        'uninstall',
-        'app_info',
-      ]);
-      const deviceActions: Array<Record<string, unknown>> = [];
-      let skydiveBlockedLeavingAction = false;
-      for (const call of rawCalls) {
-        const acArgs = ((call.args || {}) as Record<string, unknown>);
-        const actionName = typeof acArgs.action === 'string' ? acArgs.action.trim() : '';
-        if (!actionName || actionName.toLowerCase() === 'status') continue;
-        if (skydiveStayOnScreenOnly && SKYDIVE_APP_LEAVING_ACTIONS.has(actionName.toLowerCase())) {
-          skydiveBlockedLeavingAction = true;
-          continue;
-        }
-        deviceActions.push({ ...acArgs, action: actionName });
-      }
-
-      const wantsSkydiveContinue = /\[\[SKYDIVE_CONTINUE\]\]/i.test(info.text || '');
-      let finalReply = sanitizeSkydiveReply(info.text || '', deviceActions.length > 0);
-
-      // Deterministic standalone literal search / scroll fallbacks (NEVER trigger on negated, questioned, or chained prompts!)
-      if (
-        deviceActions.length === 0 &&
-        !isNonActionOrNegated &&
-        !hasExplicitMultiStepConnector(effectivePrompt) &&
-        !abortCtrl.signal.aborted
-      ) {
-        const isExplicitTapToo = /(?:اضغط|دوس|انقر|اكبس|كليك|tap|click)/i.test(normalizedPrompt);
-        const searchMatch = normalizedPrompt.match(
-          /^(?:ابحثي|ابحث|دوري|دورلي|دور|فتشي|فتش|\bsearch\b)(?:\s+(?:لي|لنا))?(?:\s+(?:في|على|علي|ب|in)\s+(?:اليوتيوب|يوتيوب|youtube|بلاي سطور|بلاي ستور|متجر بلاي|المتجر|جوجل|قوقل|google|المتصفح|متصفح|كروم|chrome|الويب|التطبيق))?(?:\s+(?:عن|على|علي|for))?\s+(.+)$/i
-        );
-        if (searchMatch && searchMatch[1] && !isExplicitTapToo) {
-          const extractedQuery = searchMatch[1]
-            .replace(/\s+(?:في|على|علي|ب)\s*(?:اليوتيوب|يوتيوب|youtube|بلاي سطور|بلاي ستور|متجر بلاي|المتجر|جوجل|قوقل|google|المتصفح|متصفح|كروم|chrome|الويب|التطبيق)\s*$/i, '')
-            .replace(/^(?:عن|على|علي|for)\s+/i, '')
-            .trim();
-          if (extractedQuery.length >= 1 && extractedQuery.length <= 120) {
-            deviceActions.push({ action: 'search', text: extractedQuery });
-            finalReply = `أبحث الآن عن «${extractedQuery}».`;
-          }
-        }
-        if (deviceActions.length === 0 && !isExplicitTapToo) {
-          if (/^(?:(?:انزل|انزلي|اسحب|اسحبي|مرر|مرري)\s*(?:لي\s*)?(?:للاسفل|الاسفل|اسفل|لتحت|تحت)|scroll down)$/i.test(normalizedPrompt)) {
-            deviceActions.push({ action: 'scroll_down' });
-            finalReply = 'أمرر للأسفل الآن.';
-          } else if (/^(?:(?:اطلع|اطلعي|اسحب|اسحبي|مرر|مرري)\s*(?:لي\s*)?(?:للاعلى|الاعلى|اعلى|لفوق|فوق)|scroll up)$/i.test(normalizedPrompt)) {
-            deviceActions.push({ action: 'scroll_up' });
-            finalReply = 'أمرر للأعلى الآن.';
-          } else if (/^(?:(?:اسحب|اسحبي|مرر|مرري|روح|روحي)\s*(?:لي\s*)?(?:لليمين|اليمين|يمين)|scroll right)$/i.test(normalizedPrompt)) {
-            deviceActions.push({ action: 'scroll_right' });
-            finalReply = 'أمرر لليمين الآن.';
-          } else if (/^(?:(?:اسحب|اسحبي|مرر|مرري|روح|روحي)\s*(?:لي\s*)?(?:لليسار|اليسار|يسار)|scroll left)$/i.test(normalizedPrompt)) {
-            deviceActions.push({ action: 'scroll_left' });
-            finalReply = 'أمرر لليسار الآن.';
-          }
-        }
-      }
-
-      // 3-Stage High-Precision Grounding (fixes tapping above/below target!)
-      // Stage 1: Exact elementId (#N) -> pixel-exact Android node bounds center
-      // Stage 2: Exact unambiguous label match in screenSnapshot.nodes -> pixel-exact Android node bounds center
-      // Stage 3: Visual locator on MEDIA_RESOLUTION_HIGH tight box_2d around ONLY the visible glyph/icon + zoom refine flag!
-      const isTapLike = (a: string) => ['tap', 'tap_text', 'double_tap', 'long_press'].includes(a.toLowerCase());
-      const hasUsableCoords = (act: Record<string, unknown>) => {
-        const xn = Number(act.xNorm);
-        const yn = Number(act.yNorm);
-        const x = Number(act.x);
-        const y = Number(act.y);
-        return (
-          (Number.isFinite(xn) && Number.isFinite(yn) && xn > 0 && yn > 0) ||
-          (Number.isFinite(x) && Number.isFinite(y) && x > 0 && y > 0)
-        );
-      };
-
-      const findExactNodeMatch = (labelRaw: string) => {
-        const q = normalizeArText(labelRaw);
-        if (!q || q.length < 1 || snapNodesList.length === 0) return null;
-        const maxArea = snapSw > 1 && snapSh > 1 ? snapSw * snapSh * 0.20 : Number.MAX_SAFE_INTEGER;
-        const boxRx = /\[(\d+),(\d+)\]\[(\d+),(\d+)\]/;
-        const exactHits = snapNodesList.filter((n) => {
-          const texts = [n.text, n.desc, n.hint]
-            .map((v) => normalizeArText(String(v || '')))
-            .filter(Boolean);
-          if (!texts.includes(q)) return false;
-          if (typeof n.bounds === 'string') {
-            const m = n.bounds.match(boxRx);
-            if (m) {
-              const area = (Number(m[3]) - Number(m[1])) * (Number(m[4]) - Number(m[2]));
-              if (area > maxArea) return false;
-            }
-          }
-          return true;
-        });
-        if (exactHits.length !== 1) return null;
-        return exactHits[0];
-      };
-
-      const groundTargetVisually = async (targetDesc: string, minConfidence = 0.25) => {
-        if (!validLiveFrame || abortCtrl.signal.aborted) return { found: false as const };
-        const locatorPrompt = [
-          'You are a precision Android UI visual grounding model.',
-          'This screenshot is 100% CLEAN and UNALTERED full phone display.',
-          'Use normalized coordinates in 0..1000 across the ENTIRE image: [ymin, xmin, ymax, xmax] where (0,0) is top-left and (1000,1000) is bottom-right.',
-          `App: ${String(screenSnapshot?.appLabel || screenSnapshot?.appPackage || 'screen')}`,
-          `User command: "${effectivePrompt.slice(0, 260)}"`,
-          `Target to tap: "${targetDesc.slice(0, 200)}"`,
-          'Rules:',
-          '1. Wrap box_2d: [ymin, xmin, ymax, xmax] tightly around ONLY the visible clickable button, icon glyph, toggle, search bar, or text label itself — DO NOT include empty padding, full container rows, avatars, or neighbor buttons above/below it!',
-          '2. Compute xNorm=(xmin+xmax)/2 and yNorm=(ymin+ymax)/2 at the exact visual center of that button/icon.',
-          '3. For search requests, target the search input or magnifying-glass icon.',
-          '4. For videos/shorts/reels, target the dead center of the thumbnail card (skip ads).',
-          '5. If the requested target is NOT clearly visible on screen, return {"found":false} — NEVER guess a random button or the screen center!',
-          '6. Return ONLY strict JSON: {"found":boolean,"box_2d":[ymin,xmin,ymax,xmax],"xNorm":number,"yNorm":number,"confidence":number,"matchedLabel":string}',
-        ].join('\n');
-
-        const parseLoc = (rawText: string) => {
-          const parsed = safeParseGeminiJson<Record<string, unknown>>(rawText, {});
-          if (!parsed || parsed.found === false) return { found: false as const };
-          let xn = Number(parsed.xNorm);
-          let yn = Number(parsed.yNorm);
-          let boxW = 0;
-          let boxH = 0;
-          let hasValidBox = false;
-          const box = Array.isArray(parsed.box_2d) && parsed.box_2d.length === 4 ? parsed.box_2d.map(Number) : null;
-          if (box && box.every((v) => Number.isFinite(v))) {
-            let [ymin, xmin, ymax, xmax] = box;
-            const maxVal = Math.max(ymin, xmin, ymax, xmax);
-            if (maxVal > 0 && maxVal <= 1) {
-              ymin *= 1000; xmin *= 1000; ymax *= 1000; xmax *= 1000;
-            }
-            if (xmax > xmin && ymax > ymin) {
-              xn = (xmin + xmax) / 2;
-              yn = (ymin + ymax) / 2;
-              boxW = xmax - xmin;
-              boxH = ymax - ymin;
-              hasValidBox = true;
-            }
-          }
-          if (parsed.found !== true && !hasValidBox) return { found: false as const };
-          // Reject giant full-screen container hallucinations instead of clicking screen center
-          if (boxW > 900 && boxH > 800) return { found: false as const };
-          const conf = Number(parsed.confidence ?? 0.72);
-          if (!Number.isFinite(xn) || !Number.isFinite(yn)) return { found: false as const };
-          if (xn > 0 && xn < 1 && yn > 0 && yn < 1) {
-            xn *= 1000;
-            yn *= 1000;
-          }
-          if (xn < 4 || xn > 996 || yn < 4 || yn > 996 || conf < minConfidence) return { found: false as const };
-          // Enable zoomed sub-pixel refinement for small OR vertically-thin buttons so taps never land above/below
-          const needsZoomRefine = boxW > 0 && boxH > 0 && (boxW < 185 || boxH < 120);
-          return {
-            found: true as const,
-            xNorm: Math.round(xn),
-            yNorm: Math.round(yn),
-            boxW: Math.round(boxW),
-            boxH: Math.round(boxH),
-            needsZoomRefine,
-            confidence: conf,
-            matchedLabel: typeof parsed.matchedLabel === 'string' ? parsed.matchedLabel.trim().slice(0, 48) : targetDesc,
-          };
-        };
-
-        const runLoc = (model: string) =>
-          aiClient.models.generateContent({
-            model,
-            contents: [
-              {
-                role: 'user',
-                parts: [
-                  { inlineData: { data: validLiveFrame.data, mimeType: validLiveFrame.mimeType } },
-                  { text: locatorPrompt },
-                ],
-              },
-            ],
+            contents: [{ role: 'user', parts: [{ text: plannerPrompt }] }],
             config: {
               responseMimeType: 'application/json',
               temperature: 0.0,
-              mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH,
             },
-          });
-
-        try {
-          try {
-            const first = await withAttemptTimeout(runLoc(SECONDARY_MODEL), 10_000, abortCtrl.signal);
-            const p1 = parseLoc(first.text || '');
-            if (p1.found) return p1;
-          } catch (err) {
-            if (isRequestAbortedError(err) || abortCtrl.signal.aborted) return { found: false as const };
-          }
-          const second = await withAttemptTimeout(runLoc(FAST_RELIABLE_MODEL), 8_000, abortCtrl.signal);
-          return parseLoc(second.text || '');
-        } catch {
-          return { found: false as const };
-        }
-      };
-
-      const droppedUnverifiedTapActions = new Set<Record<string, unknown>>();
-      for (const act of deviceActions) {
-        const actType = String(act.action || '').toLowerCase();
-        if (!isTapLike(actType)) continue;
-
-        // Stage 1: elementId (#N) — STRICT verification: reject unlabeled, oversized, or label-mismatched nodes!
-        const elId = Number(act.elementId);
-        if (Number.isFinite(elId) && elId > 0 && snapNodesList.length > 0) {
-          const matchedNode = snapNodesList.find((n, idx) => (typeof n?.order === 'number' ? n.order : idx + 1) === Math.floor(elId));
-          if (matchedNode) {
-            const boxRx = /\[(\d+),(\d+)\]\[(\d+),(\d+)\]/;
-            let nodeAreaOk = true;
-            if (snapSw > 1 && snapSh > 1 && typeof matchedNode.bounds === 'string') {
-              const bm = matchedNode.bounds.match(boxRx);
-              if (bm) {
-                const area = (Number(bm[3]) - Number(bm[1])) * (Number(bm[4]) - Number(bm[2]));
-                if (area > snapSw * snapSh * 0.25) nodeAreaOk = false;
-              }
-            }
-            const wantedText = normalizeArText(String(act.text || act.note || ''));
-            const nodeTexts = [matchedNode.text, matchedNode.desc, matchedNode.hint, matchedNode.resourceId]
-              .map((v) => normalizeArText(String(v || '')))
-              .filter(Boolean);
-            // NEVER accept an unlabeled node or an elementId without an explicit matching label/resourceId!
-            const labelOk =
-              wantedText.length > 0 &&
-              nodeTexts.length > 0 &&
-              nodeTexts.some((nt) => nt === wantedText || nt.includes(wantedText) || (nt.length >= 2 && wantedText.includes(nt)));
-            if (nodeAreaOk && labelOk) {
-              const cx = Number(matchedNode.centerX || 0);
-              const cy = Number(matchedNode.centerY || 0);
-              const xn = typeof matchedNode.xNorm === 'number' ? matchedNode.xNorm : snapSw > 1 && cx > 0 ? Math.round((cx / snapSw) * 1000) : NaN;
-              const yn = typeof matchedNode.yNorm === 'number' ? matchedNode.yNorm : snapSh > 1 && cy > 0 ? Math.round((cy / snapSh) * 1000) : NaN;
-              if (cx > 0 && cy > 0) {
-                act.x = Math.round(cx);
-                act.y = Math.round(cy);
-              }
-              if (Number.isFinite(xn) && Number.isFinite(yn)) {
-                act.xNorm = xn;
-                act.yNorm = yn;
-              }
-              if (!act.text && (matchedNode.text || matchedNode.desc)) {
-                act.text = String(matchedNode.text || matchedNode.desc).slice(0, 60);
-              }
-              if (actType === 'tap_text') act.action = 'tap';
-              act.needsZoomRefine = false;
-              act.groundSource = 'element_id';
-              continue;
-            }
-            delete act.elementId;
-          }
-        }
-
-        // Stage 2: Exact unambiguous label match in Android accessibility tree (NEVER loose substring!)
-        const labelHint = String(act.text || act.note || '').trim();
-        const exactNode = labelHint ? findExactNodeMatch(labelHint) : null;
-        if (exactNode) {
-          const cx = Number(exactNode.centerX || 0);
-          const cy = Number(exactNode.centerY || 0);
-          const xn = typeof exactNode.xNorm === 'number' ? exactNode.xNorm : snapSw > 1 && cx > 0 ? Math.round((cx / snapSw) * 1000) : NaN;
-          const yn = typeof exactNode.yNorm === 'number' ? exactNode.yNorm : snapSh > 1 && cy > 0 ? Math.round((cy / snapSh) * 1000) : NaN;
-          if (cx > 0 && cy > 0 && Number.isFinite(xn) && Number.isFinite(yn)) {
-            act.x = Math.round(cx);
-            act.y = Math.round(cy);
-            act.xNorm = xn;
-            act.yNorm = yn;
-            if (!act.text && (exactNode.text || exactNode.desc)) {
-              act.text = String(exactNode.text || exactNode.desc).slice(0, 60);
-            }
-            if (actType === 'tap_text') act.action = 'tap';
-            act.needsZoomRefine = false;
-            act.groundSource = 'node_exact';
-            continue;
-          }
-        }
-
-        // Stage 3: High-precision visual grounding (gemini-4-hydrogen -> box_2d)
-        if (validLiveFrame && !abortCtrl.signal.aborted) {
-          const visualTarget = labelHint || effectivePrompt;
-          const g = await groundTargetVisually(visualTarget, 0.30);
-          if (g.found && g.xNorm !== undefined && g.yNorm !== undefined) {
-            delete act.x;
-            delete act.y;
-            act.xNorm = g.xNorm;
-            act.yNorm = g.yNorm;
-            act.needsZoomRefine = g.needsZoomRefine === true;
-            act.groundSource = 'vision';
-            if (g.boxW && g.boxW > 0) act.boxW = g.boxW;
-            if (g.boxH && g.boxH > 0) act.boxH = g.boxH;
-            if (!act.text && g.matchedLabel) act.text = g.matchedLabel;
-            if (actType === 'tap_text') act.action = 'tap';
-          } else if (hasUsableCoords(act)) {
-            // Keep main model's explicit coordinates if locator timed out / couldn't refine
-            act.groundSource = 'model_coords';
-          } else {
-            droppedUnverifiedTapActions.add(act);
-          }
-        } else if (!hasUsableCoords(act)) {
-          droppedUnverifiedTapActions.add(act);
-        }
-      }
-      if (droppedUnverifiedTapActions.size > 0) {
-        const kept = deviceActions.filter((a) => !droppedUnverifiedTapActions.has(a));
-        deviceActions.splice(0, deviceActions.length, ...kept);
-        if (deviceActions.length === 0) {
-          finalReply = 'ما لقيت العنصر المطلوب بوضوح على الشاشة، ما ضغطت مكان خطأ.';
-        }
-      }
-
-      // Literal obedience: NEVER invent a blind low-confidence rescue tap when the model didn't propose one
-      // or when an unrequested/out-of-scope action was blocked!
-      if (deviceActions.length === 0 && skydiveBlockedLeavingAction) {
-        finalReply = 'لم أنفّذ أي إجراء خارج ما طلبته صراحةً.';
-      }
-
-      // Filter already-succeeded duplicates in this same Skydive turn
-      const prevSucceededActionKeys = new Set<string>();
-      for (const entry of prevActionLogStrings) {
-        if (!entry.includes('-> ok') || entry.includes('BUT search/enter') || entry.includes('screenChanged=false')) continue;
-        const m = entry.match(/step\s+\d+:\s*([a-z_]+)\(([^)]*)\)\s*->\s*ok/i);
-        if (m) prevSucceededActionKeys.add(`${m[1].trim().toLowerCase()}|${m[2].trim().toLowerCase()}`);
-      }
-      if (prevSucceededActionKeys.size > 0 && deviceActions.length > 0) {
-        const filtered = deviceActions.filter((a) => {
-          const actName = String(a.action || '').trim().toLowerCase();
-          if (['status', 'read_screen', 'screenshot', 'wait'].includes(actName)) return true;
-          const targetKey = String(a.text || a.packageName || '').trim().slice(0, 32).toLowerCase();
-          if (prevSucceededActionKeys.has(`${actName}|${targetKey}`)) return false;
-          if (prevSucceededActionKeys.has(buildAndroidActionSignature(a))) return false;
-          return true;
-        });
-        if (filtered.length !== deviceActions.length) {
-          deviceActions.splice(0, deviceActions.length, ...filtered);
-        }
-      }
-
-      // Hard literal-obedience filter: strip ANY action outside what the user literally requested
-      const literalCheck = filterLiteralSkydiveActions(effectivePrompt, deviceActions);
-      if (literalCheck.blocked.length > 0) {
-        console.log(
-          `[Skydive-LiteralGuard] blocked=${literalCheck.blocked.map((b) => `${b.action}:${b.reason}`).join(',')}`
-        );
-        deviceActions.splice(0, deviceActions.length, ...literalCheck.allowed);
-        if (deviceActions.length === 0) {
-          finalReply = isNonActionOrNegated
-            ? 'حاضر، لم أنفّذ أي إجراء على الشاشة.'
-            : 'لم أنفّذ أي خطوة خارج ما طلبته بالضبط.';
-        }
-      }
-
-      const hasMultiStepConnector = hasExplicitMultiStepConnector(effectivePrompt);
-      const isSearchPrompt = /(?:ابحث|دور|فتش|\bsearch\b)/i.test(normalizedPrompt);
-
-      const proposedFulfillsSingleIntent =
-        exactSingleIntent !== null &&
-        deviceActions.some((a) => doesActionFulfillSingleIntent(exactSingleIntent, String(a.action || '')));
-      const launchedAppOnFirstStep =
-        numericSkydiveStep === 1 &&
-        deviceActions.some((a) => ['launch', 'launch_app', 'open_browser', 'open_url'].includes(String(a.action || '').toLowerCase()));
-      const performedTerminalSingleAction = deviceActions.some((a) =>
-        [
-          'launch', 'launch_app', 'open_browser', 'open_url', 'open_settings',
-          'quick_settings', 'open_app_drawer', 'search', 'submit', 'search_key',
-          'tap', 'tap_text', 'double_tap', 'long_press', 'text',
-          'scroll_down', 'scroll_up', 'scroll_left', 'scroll_right', 'swipe', 'key', 'lock_screen',
-        ].includes(String(a.action || '').toLowerCase())
+          }),
+        { hasRichMedia: false, signal: abortCtrl.signal, maxAttempts: 2 }
       );
-      const prevAlreadySucceededNonSearchSubmit = prevActionLogStrings.some(
-        (s) => s.includes('-> ok') && !s.includes('BUT search/enter') && !s.includes('screenChanged=false')
-      );
-      const isSingleStepActionDone =
-        (proposedFulfillsSingleIntent ||
-          ((performedTerminalSingleAction || prevAlreadySucceededNonSearchSubmit) &&
-            !hasMultiStepConnector &&
-            (!isSearchPrompt || performedTerminalSingleAction) &&
-            (isGoalSingleStep || !/(?:مجلد|فولدر|folder)/i.test(effectivePrompt)))) &&
-        !hasPendingSearchSubmit;
 
-      const skydiveDone =
-        numericSkydiveStep >= numericSkydiveMax ||
-        deviceActions.length === 0 ||
-        isSingleStepActionDone ||
-        (!wantsSkydiveContinue && !(launchedAppOnFirstStep && hasMultiStepConnector));
+      const parsed = safeParseGeminiJson<{ steps?: unknown }>(plannerResp.text || '{}', {});
+      const validated = validateSkydivePlan({
+        message: effectivePrompt,
+        screenMap: normalizedScreenMap,
+        installedApps: safeInstalledApps,
+        proposedSteps: parsed?.steps,
+      });
 
+      const skydiveDone = validated.remainingClauses.length === 0 || validated.status !== 'ready';
       console.log(
-        `[Skydive-Isolated] app=${String(screenSnapshot?.appPackage || 'unknown')} nodes=${snapNodesList.length} frame=${validLiveFrame ? `ok(${validLiveFrame.data.length}ch)` : 'MISSING'} actions=${deviceActions.length} done=${skydiveDone}`
+        `[Skydive-v2-Plan] app=${normalizedScreenMap.appPackage || 'unknown'} elems=${normalizedScreenMap.elementCount} status=${validated.status} steps=${validated.plan.length} rem=${validated.remainingClauses.length}`
       );
-
       res.json({
-        reply: finalReply,
-        replies: [finalReply],
-        ...(deviceActions.length > 0 ? { deviceActions } : {}),
+        system: 'screen-map-plan-v2',
+        status: validated.status,
+        reply: validated.reply,
+        replies: [validated.reply],
+        plan: validated.plan,
+        remainingClauses: validated.remainingClauses,
+        ...(validated.candidates ? { candidates: validated.candidates } : {}),
         skydiveDone,
-        ...(exactSingleIntent ? { exactSingleIntent } : {}),
       });
     } catch (error) {
       if (isRequestAbortedError(error) || abortCtrl.signal.aborted || res.writableEnded) {
@@ -4695,6 +4153,7 @@ async function createApp() {
     }
   };
 
+  app.post('/api/skydive/command', handleIsolatedSkydiveRequest);
   app.post('/api/skydive/step', handleIsolatedSkydiveRequest);
 
   app.post('/api/chat', async (req: Request, res: Response) => {
@@ -8458,132 +7917,6 @@ async function createApp() {
           void ai.files.delete({ name: fileName }).catch(() => {});
         }
       }
-    }
-  });
-
-  app.post('/api/skydive/refine-tap', async (req: Request, res: Response) => {
-    const abortController = new AbortController();
-    const onClose = () => {
-      if (!res.writableEnded) abortController.abort();
-    };
-    res.on('close', onClose);
-    try {
-      const {
-        cropBase64 = '',
-        mimeType = 'image/jpeg',
-        targetLabel = '',
-        userPrompt = '',
-      } = req.body as {
-        cropBase64?: string;
-        mimeType?: string;
-        targetLabel?: string;
-        userPrompt?: string;
-      };
-      const cleaned = String(cropBase64 || '').replace(/^data:[^;]+;base64,/, '').trim();
-      if (!cleaned || cleaned.length < 200 || cleaned.length > 3_800_000) {
-        res.status(400).json({ found: false, error: 'invalid_crop' });
-        return;
-      }
-      const safeMime = /^image\/(jpeg|jpg|png|webp)$/i.test(String(mimeType || '')) ? String(mimeType).replace('image/jpg', 'image/jpeg') : 'image/jpeg';
-      const safeTarget = String(targetLabel || '').trim().slice(0, 120);
-      const safePrompt = String(userPrompt || '').trim().slice(0, 260);
-      const ai = getGeminiClient();
-      const refinePrompt = [
-        'You are a sub-pixel precision UI tap refiner for Android.',
-        'This image is a MAGNIFIED ZOOMED CROP (2.4x–3.2x zoom) around a candidate button, icon, toggle, or text link.',
-        'There is a fine teal 0..1000 coordinate ruler along the TOP edge (X), LEFT edge (Y), and RIGHT edge (Y), plus faint dashed guide hairlines at 250 / 500 / 750.',
-        'COMPLETELY IGNORE the ruler ticks, ruler numbers, and dashed guide hairlines — they are measurement aids only.',
-        `User request: "${safePrompt || safeTarget}"`,
-        safeTarget ? `Target label/hint: "${safeTarget}"` : '',
-        'Task: Locate the exact SMALL button, icon, glyph, toggle, close "×", menu "⋮", gear, language chip, or text inside THIS magnified crop.',
-        'Return tight bounding box "box_2d": [ymin, xmin, ymax, xmax] in 0..1000 relative to THIS magnified crop image wrapping ONLY the visible button/icon/text glyph (NO empty padding or neighbor labels above/below!), and its EXACT dead center "xNorm", "yNorm" in 0..1000.',
-        'Double-check your center against the teal TOP ruler (X) AND both LEFT/RIGHT rulers (Y) so the tap hits dead-center vertically and horizontally on the actual visual icon/text pixels (NOT above, below, or on empty margin!).',
-        'If the requested target is genuinely NOT visible inside this zoomed crop, return {"found": false}.',
-        'Output ONLY strict JSON: {"found": boolean, "box_2d": [ymin, xmin, ymax, xmax], "xNorm": number, "yNorm": number, "confidence": number, "matchedLabel": string}',
-      ]
-        .filter(Boolean)
-        .join('\n');
-
-      const runRefine = (modelName: string) =>
-        ai.models.generateContent({
-          model: modelName,
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                { inlineData: { data: cleaned, mimeType: safeMime } },
-                { text: refinePrompt },
-              ],
-            },
-          ],
-          config: {
-            responseMimeType: 'application/json',
-            temperature: 0.0,
-            mediaResolution: MediaResolution.MEDIA_RESOLUTION_HIGH,
-          },
-        });
-
-      const parseRefine = (rawText: string) => {
-        const parsed = safeParseGeminiJson<Record<string, unknown>>(rawText, {});
-        if (!parsed || parsed.found !== true) return { found: false as const };
-        let xn = Number(parsed.xNorm);
-        let yn = Number(parsed.yNorm);
-        let boxW = 0;
-        let boxH = 0;
-        const box = Array.isArray(parsed.box_2d) && parsed.box_2d.length === 4 ? parsed.box_2d.map(Number) : null;
-        if (box && box.every((v) => Number.isFinite(v))) {
-          let [ymin, xmin, ymax, xmax] = box;
-          const maxVal = Math.max(ymin, xmin, ymax, xmax);
-          if (maxVal > 0 && maxVal <= 1) {
-            ymin *= 1000; xmin *= 1000; ymax *= 1000; xmax *= 1000;
-          }
-          if (xmax > xmin && ymax > ymin) {
-            xn = (xmin + xmax) / 2;
-            yn = (ymin + ymax) / 2;
-            boxW = xmax - xmin;
-            boxH = ymax - ymin;
-          }
-        }
-        const conf = Number(parsed.confidence ?? 0.7);
-        if (!Number.isFinite(xn) || !Number.isFinite(yn)) return { found: false as const };
-        if (xn > 0 && xn <= 1) xn *= 1000;
-        if (yn > 0 && yn <= 1) yn *= 1000;
-        if (xn < 3 || xn > 997 || yn < 3 || yn > 997 || conf < 0.45) return { found: false as const };
-        return {
-          found: true as const,
-          xNorm: Math.round(xn),
-          yNorm: Math.round(yn),
-          boxW: Math.round(boxW),
-          boxH: Math.round(boxH),
-          confidence: conf,
-          matchedLabel: typeof parsed.matchedLabel === 'string' ? parsed.matchedLabel.trim().slice(0, 48) : safeTarget,
-        };
-      };
-
-      try {
-        const firstResp = await withAttemptTimeout(runRefine(FAST_RELIABLE_MODEL), 8_000, abortController.signal);
-        const firstParsed = parseRefine(firstResp.text || '');
-        if (firstParsed.found) {
-          res.json(firstParsed);
-          return;
-        }
-      } catch (err) {
-        if (isRequestAbortedError(err) || abortController.signal.aborted) {
-          if (!res.writableEnded) res.status(499).end();
-          return;
-        }
-      }
-
-      const secondResp = await withAttemptTimeout(runRefine(SECONDARY_MODEL), 8_500, abortController.signal);
-      res.json(parseRefine(secondResp.text || ''));
-    } catch (error) {
-      if (isRequestAbortedError(error) || abortController.signal.aborted) {
-        if (!res.writableEnded) res.status(499).end();
-        return;
-      }
-      res.json({ found: false });
-    } finally {
-      res.off('close', onClose);
     }
   });
 

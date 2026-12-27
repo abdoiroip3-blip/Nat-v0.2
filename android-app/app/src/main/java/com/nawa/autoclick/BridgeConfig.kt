@@ -21,13 +21,13 @@ object BridgeConfig {
     }
 
     fun getVisionAlwaysOn(context: Context): Boolean {
-        return true
+        return false
     }
 
     fun setVisionAlwaysOn(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putBoolean(KEY_VISION_ALWAYS_ON, true)
+            .putBoolean(KEY_VISION_ALWAYS_ON, false)
             .apply()
     }
 
